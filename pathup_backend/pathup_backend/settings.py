@@ -31,9 +31,9 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 SECRET_KEY = 'django-insecure-+%_o)s!!542i!il5#z5d574qa&@ug8eb)y!ubdgfw(s-rkpf_r'
 
 # SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = True
+DEBUG = False
 
-ALLOWED_HOSTS = ['localhost', '127.0.0.1']
+ALLOWED_HOSTS = ['api.pathup.in', 'localhost', '127.0.0.1']
 
 
 # Application definition
@@ -55,6 +55,7 @@ INSTALLED_APPS = [
 MIDDLEWARE = [
     'corsheaders.middleware.CorsMiddleware',
     'django.middleware.security.SecurityMiddleware',
+    'whitenoise.middleware.WhiteNoiseMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
     'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
@@ -90,8 +91,8 @@ DATABASES = {
     'default': {
         'ENGINE': 'django.db.backends.mysql',
         'NAME': 'pathup_db',
-        'USER': 'root',
-        'PASSWORD': '2006',
+        'USER': 'pathup_user',
+        'PASSWORD': 'StrongPassword123!',
         'HOST': 'localhost',
     }
 }
@@ -104,7 +105,7 @@ CACHES = {
         "LOCATION": "redis://127.0.0.1:6379/1",
         "KEY_PREFIX": "pathup",
         "OPTIONS": {
-            "CLIENT_CLASS": "django_redis.client.DefaultClient",
+"https://da02-103-78-18-195.ngrok-free.app"            "CLIENT_CLASS": "django_redis.client.DefaultClient",
             "CONNECTION_POOL_KWARGS": {"max_connections": 100},
             "IGNORE_EXCEPTIONS": True,
             "COMPRESSOR": "django_redis.compressors.zlib.ZlibCompressor",
@@ -115,9 +116,14 @@ CACHES = {
 CORS_ALLOWED_ORIGINS = [
     "http://localhost:5173", # Vite React default
     "http://127.0.0.1:5173",
+    "https://pathup.in",      # Production Frontend (Apex)
+    "https://www.pathup.in",  # Production Frontend (WWW Subdomain)
 ]
 CORS_ALLOW_ALL_ORIGINS = True # Enable during dev to avoid React fetch blocks
-
+CSRF_TRUSTED_ORIGINS = [
+    'https://dev.pathup.in',"https://*.ngrok-free.app",'https://proposable-catrina-unsoundly.ngrok-free.dev','https://*.ngrok-free.dev',
+    'https://*.ngrok.io','https://*.pathup.in'
+]
 
 # Password validation
 # https://docs.djangoproject.com/en/6.0/ref/settings/#auth-password-validators
@@ -157,6 +163,7 @@ STATIC_URL = 'static/'
 STATICFILES_DIRS = [
     BASE_DIR / 'static',
 ]
+STATIC_ROOT = BASE_DIR / 'staticfiles'
 
 # Media files (Uploaded Logos, College Images)
 MEDIA_URL = '/media/'
@@ -345,3 +352,11 @@ JAZZMIN_UI_TWEAKS = {
         "success": "btn-success",
     },
 }
+#verify datatype
+SECURE_CONTENT_TYPE_NOSNIFF = True
+#block embbeded  
+X_FRAME_OPTIONS ='DENY'
+#hide paths in url 
+SECURE_REFERRER_POLICY = 'strict-origin-when-cross-origin'
+# Trust Cloudflare's HTTPS 
+SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')

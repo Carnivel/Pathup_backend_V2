@@ -33,8 +33,9 @@ def initialize_index(index_name='colleges'):
         index = client.get_index(index_name)
     except meilisearch.errors.MeilisearchApiError as e:
         if e.code == 'index_not_found':
-            # Create if missing
-            client.create_index(index_name, {'primaryKey': 'id'})
+            # Create if missing and wait for task completion
+            task = client.create_index(index_name, {'primaryKey': 'id'})
+            client.wait_for_task(task.task_uid)
             index = client.get_index(index_name)
             
             index.update_settings({
