@@ -1,4 +1,5 @@
 import os
+import sys
 import django
 from django.db import connection
 from django.db.models.signals import post_save, post_delete
@@ -10,6 +11,13 @@ django.setup()
 from colleges.models import University, College, Stream, Specialization, Degree, Course, CollegeCourse
 from colleges.signals import save_college_signal, delete_college_signal, update_course_signal, update_review_signal
 
+# Runtime safety lock: legacy script disconnects Core signals and writes raw tuition_fee=0.0
+if '--force-legacy-bootstrap' not in sys.argv:
+    raise RuntimeError(
+        "migrate_legacy_data.py is DEPRECATED because it disconnects Core signals and bypasses DataProposal governance. "
+        "Use `python manage.py import_colleges --mode=stage` instead, or pass --force-legacy-bootstrap only on an empty DB."
+    )
+
 # Disconnect Meilisearch / Cache signals to prevent timeouts during migration
 post_save.disconnect(save_college_signal, sender=College)
 post_delete.disconnect(delete_college_signal, sender=College)
@@ -17,6 +25,8 @@ post_save.disconnect(update_course_signal, sender=CollegeCourse)
 post_delete.disconnect(update_course_signal, sender=CollegeCourse)
 
 def migrate():
+    if College.objects.exists():
+        raise RuntimeError("--force-legacy-bootstrap is only permitted on an empty College table.")
     print("Starting data migration from legacy tables to Django tables (Signals Bypassed)...")
 
     # 1. Migrate Universities & Colleges

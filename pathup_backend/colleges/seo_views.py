@@ -7,7 +7,8 @@ from django.conf import settings
 from django.urls import reverse
 from django_redis import get_redis_connection
 
-from .models import College
+from .cache_version import build_versioned_cache_key
+from .models import College, CollegeCourse, Course, CourseAlias, CoursePublicMapping
 from .seo_schema import generate_college_jsonld, generate_item_list_jsonld, MAIN_WEBSITE_URL
 
 class SEOSummaryBaseAPIView(views.APIView):
@@ -15,8 +16,8 @@ class SEOSummaryBaseAPIView(views.APIView):
     throttle_classes = [] # Handled by CDN/Nginx caching mostly
     
     def fetch_from_redis(self, key):
-        redis_client = get_redis_connection("default")
         try:
+            redis_client = get_redis_connection("default")
             data = redis_client.get(key)
             if data:
                 return json.loads(data)
@@ -81,24 +82,99 @@ class SEOStateSummaryDetailAPIView(SEOSummaryBaseAPIView):
         if not data: return Response({"error": "State SEO data not found"}, status=404)
         return Response(data)
 
-@method_decorator(cache_page(settings.CACHE_TTL * 24), name='get')
-@method_decorator(cache_control(public=True, max_age=settings.CACHE_TTL * 24), name='get')
 class SEOCourseSummaryListAPIView(SEOSummaryBaseAPIView):
     def get(self, request, *args, **kwargs):
-        # TODO: Implement course level aggregation in the celery task 
-        # (This acts as a placeholder or reads whatever the task put out)
         data = self.fetch_from_redis("seo:course:all")
-        if not data: return Response({"results": []})
-        return Response({"results": data})
+        if data:
+            return Response({"results": data})
+        mappings = list(
+            CoursePublicMapping.objects.filter(is_active=True)
+            .select_related('primary_course__degree', 'primary_course__specialization__stream')
+            .order_by('public_course_id')
+        )
+        results = [
+            {
+                'public_course_id': m.public_course_id,
+                'slug': m.canonical_slug,
+                'name': m.display_name_override or str(m.primary_course),
+                'stream': m.stream_slug,
+                'updated_at': m.updated_at.isoformat() if m.updated_at else None,
+            }
+            for m in mappings
+        ]
+        return Response({"results": results})
 
-@method_decorator(cache_page(settings.CACHE_TTL * 24), name='get')
-@method_decorator(cache_control(public=True, max_age=settings.CACHE_TTL * 24), name='get')
+
 class SEOCourseSummaryDetailAPIView(SEOSummaryBaseAPIView):
     def get(self, request, slug, *args, **kwargs):
-        course_slug = slug.lower().strip()
-        data = self.fetch_from_redis(f"seo:course:{course_slug}")
-        if not data: return Response({"error": "Course SEO data not found"}, status=404)
-        return Response(data)
+        ident = (slug or '').lower().strip()
+        data = self.fetch_from_redis(f"seo:course:{ident}")
+        if data:
+            return Response(data)
+
+        mapping = None
+        course = None
+        if ident.isdigit():
+            mapping = CoursePublicMapping.objects.select_related(
+                'primary_course__degree', 'primary_course__specialization__stream'
+            ).filter(public_course_id=int(ident), is_active=True).first()
+            if mapping:
+                course = mapping.primary_course
+        if not course:
+            mapping = CoursePublicMapping.objects.select_related(
+                'primary_course__degree', 'primary_course__specialization__stream'
+            ).filter(canonical_slug=ident, is_active=True).first()
+            if mapping:
+                course = mapping.primary_course
+        if not course:
+            course = Course.objects.select_related('degree', 'specialization__stream').filter(slug=ident, is_archived=False).first()
+
+        if not course:
+            return Response({"error": "Course SEO data not found"}, status=404)
+
+        alias_ids = list(CourseAlias.objects.filter(duplicate_of=course).values_list('course_id', flat=True))
+        target_course_ids = [course.id, *alias_ids]
+        offerings = CollegeCourse.objects.filter(
+            course_id__in=target_course_ids,
+            is_offered=True,
+            college__status='completed',
+            college__is_archived=False,
+        ).select_related('college')
+
+        state_counts = {}
+        fees = []
+        col_ids = set()
+        for cc in offerings:
+            col_ids.add(cc.college_id)
+            st = (cc.college.state or '').strip()
+            if st:
+                state_counts[st] = state_counts.get(st, 0) + 1
+            if cc.tuition_status in ('known', 'confirmed_zero') and cc.normalized_annual_tuition is not None:
+                fees.append(float(cc.normalized_annual_tuition))
+
+        state_breakdown = [
+            {'name': st, 'slug': st.lower().replace(' ', '-'), 'count': cnt}
+            for st, cnt in sorted(state_counts.items(), key=lambda x: (-x[1], x[0]))
+        ]
+        return Response({
+            'id': course.id,
+            'public_course_id': mapping.public_course_id if mapping else None,
+            'slug': mapping.canonical_slug if mapping else course.slug,
+            'course_slug': course.slug,
+            'name': (mapping.display_name_override if mapping else '') or str(course),
+            'degree': course.degree.name if course.degree else '',
+            'specialization': course.specialization.name if course.specialization else '',
+            'stream': (course.specialization.stream.name if course.specialization and course.specialization.stream else ''),
+            'duration_years': float(course.duration_years) if course.duration_years else None,
+            'overview_summary': course.overview_summary or '',
+            'eligibility_summary': course.eligibility_summary or '',
+            'career_outcomes': course.career_outcomes or [],
+            'total_colleges': len(col_ids),
+            'state_breakdown': state_breakdown,
+            'min_annual_fee': min(fees) if fees else None,
+            'max_annual_fee': max(fees) if fees else None,
+            'updated_at': course.updated_at.isoformat() if course.updated_at else None,
+        })
 
 @method_decorator(cache_page(settings.CACHE_TTL * 1), name='get') # Cache for 1 hour to stay fresher
 @method_decorator(cache_control(public=True, max_age=settings.CACHE_TTL * 1), name='get')

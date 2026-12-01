@@ -4,7 +4,11 @@ from .views import (
     CollegeDetailAPIView, 
     CollegeSearchAPIView, 
     SystemHealthAPIView,
-    TrendingCollegesAPIView
+    TrendingCollegesAPIView,
+    CollegeComparisonAPIView,
+    FeeAtlasAPIView,
+    CutoffPredictorAPIView,
+    CollegeCorrectionReportAPIView
 )
 from .seo_views import (
     SEOCitySummaryListAPIView, SEOCitySummaryDetailAPIView,
@@ -34,7 +38,13 @@ urlpatterns = [
     path('api/sitemap/', SitemapAPIView.as_view(), name='sitemap'),
     path('api/robots/', RobotsAPIView.as_view(), name='robots'),
     
-    # Detail Views
+    # Insights & Predictor (Phase 2)
+    path('api/insights/fee-atlas/', FeeAtlasAPIView.as_view(), name='fee-atlas'),
+    path('api/predictor/', CutoffPredictorAPIView.as_view(), name='cutoff-predictor'),
+
+    # Detail & Compare Views
     path('api/colleges/trending/', TrendingCollegesAPIView.as_view(), name='college-trending'),
+    path('api/colleges/compare/', CollegeComparisonAPIView.as_view(), name='college-compare'),
+    path('api/colleges/<slug:slug>/report-correction/', CollegeCorrectionReportAPIView.as_view(), name='college-report-correction'),
     path('api/colleges/<slug:slug>/', CollegeDetailAPIView.as_view(), name='college-detail'),
 ]

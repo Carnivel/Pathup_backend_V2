@@ -21,13 +21,13 @@ class Command(BaseCommand):
             self.stdout.write(self.style.ERROR('Meilisearch connection failed. Aborting.'))
             return
 
-        # 3. Batch process documents from MySQL
+        # 3. Batch process ONLY published, non-archived documents from MySQL
         batch_size = 1000
-        queryset = College.objects.prefetch_related(
+        queryset = College.published.select_related('university').prefetch_related(
             'offered_courses__course__degree',
             'offered_courses__course__specialization',
             'reviews'
-        ).all()
+        ).order_by('id')
         
         total_colleges = queryset.count()
         self.stdout.write(f'Found {total_colleges} colleges to synchronize.')

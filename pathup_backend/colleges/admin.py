@@ -1,91 +1,130 @@
-from django.contrib import admin
-from django.urls import path, reverse
-from django.shortcuts import redirect, get_object_or_404
+from django import forms
+from django.contrib import admin, messages
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.utils.html import format_html
+
+from .catalog_apply import CoreCatalogApplyService
 from .models import (
-    University, Facility, Accreditation, EntranceExam, Stream, Specialization,
-    Degree, Course, College, CollegeImage, CollegeVideo, CollegeCourse,
-    Skill, Career, Job, Placement, StudentReview
+    Accreditation,
+    Career,
+    College,
+    CollegeCorrectionReport,
+    CollegeCourse,
+    CollegeImage,
+    CollegeVideo,
+    Course,
+    CourseAlias,
+    CoursePublicMapping,
+    Degree,
+    EntranceExam,
+    ExamCutoff,
+    Facility,
+    Job,
+    OfferingFeeSchedule,
+    Placement,
+    Skill,
+    Specialization,
+    Stream,
+    StudentReview,
+    SystemVersionCounter,
+    University,
 )
 
 
-# ─── Inlines ──────────────────────────────────────────────────────────────────
+# ─── Audited Superuser Emergency Override Forms ─────────────────────────────
+
+
+class AuditedCollegeAdminForm(forms.ModelForm):
+    emergency_override_reason = forms.CharField(
+        required=True,
+        min_length=8,
+        widget=forms.Textarea(attrs={'rows': 2, 'placeholder': 'Mandatory audit reason (min 8 chars) for direct Django Admin mutation.'}),
+        help_text='Normal catalog edits should go through PathUp Studio (/studio/colleges). Direct Admin saves are superuser-only and audited.',
+    )
+
+    class Meta:
+        model = College
+        fields = '__all__'
+
+
+class AuditedCollegeCourseAdminForm(forms.ModelForm):
+    emergency_override_reason = forms.CharField(
+        required=True,
+        min_length=8,
+        widget=forms.Textarea(attrs={'rows': 2, 'placeholder': 'Mandatory audit reason (min 8 chars) for direct Django Admin mutation.'}),
+    )
+
+    class Meta:
+        model = CollegeCourse
+        fields = '__all__'
+
+
+# ─── Inlines (Read-Only in Admin; Use Studio for Governance) ──────────────────
+
 
 class CollegeImageInline(admin.TabularInline):
     model = CollegeImage
-    extra = 1
-    fields = ('image', 'caption', 'is_primary')
+    extra = 0
+    fields = ('image', 'caption', 'is_primary', 'display_order')
+
 
 class CollegeVideoInline(admin.TabularInline):
     model = CollegeVideo
-    extra = 1
+    extra = 0
     fields = ('video_url', 'title')
 
+
 class CollegeCourseInline(admin.TabularInline):
-    """Inline for managing Courses Offered by the College"""
+    """Read-only summary of offerings; direct fee mutations belong in Studio proposals."""
     model = CollegeCourse
-    extra = 1
-    fields = ('course', 'tuition_fee', 'seat_intake', 'entrance_exam', 'placement_rate', 'average_salary')
-    autocomplete_fields = ['course', 'entrance_exam']
-    
-    # Enables a clickable link leading to the dedicated change page for this record.
-    show_change_link = True 
-    # Removed 'classes = ['collapse']' so it's visible fully by default when tab is clicked.
+    extra = 0
+    fields = ('course', 'tuition_status', 'tuition_fee', 'fee_billing_period', 'seat_intake', 'entrance_exam', 'is_offered')
+    readonly_fields = ('course', 'tuition_status', 'tuition_fee', 'fee_billing_period', 'seat_intake', 'entrance_exam', 'is_offered')
+    can_delete = False
+    show_change_link = True
+
+    def has_add_permission(self, request, obj=None):
+        return False
+
 
 class StudentReviewInline(admin.StackedInline):
-    """Inline for managing Reviews related to the College"""
     model = StudentReview
     extra = 0
     fields = ('reviewer_role', 'rating_score', 'review_text', 'year_of_study_or_graduation')
 
 
-# ─── College Admin ────────────────────────────────────────────────────────────
+# ─── College Admin (Governed: Superuser-Only Override w/ Mandatory Reason) ───
+
 
 class CollegeAdmin(admin.ModelAdmin):
-    # ─ List View Configuration ─
+    form = AuditedCollegeAdminForm
     list_display = (
         'name', 'city', 'state', 'ownership_type',
-        'status', 'status_badge', 'toggle_button',
+        'status', 'is_archived', 'version', 'status_badge', 'studio_link',
     )
-    list_editable = ('city', 'status')
-    list_filter = ('status', 'state', 'ownership_type')
-    search_fields = ('name', 'city', 'state')
+    list_filter = ('status', 'is_archived', 'state', 'ownership_type')
+    search_fields = ('name', 'city', 'state', 'aicte_id', 'slug')
     autocomplete_fields = ['university', 'accreditations', 'facilities']
+    readonly_fields = ('version', 'last_verified_at', 'archived_at', 'created_at', 'updated_at')
     list_per_page = 50
     list_select_related = ('university',)
     prepopulated_fields = {'slug': ('name',)}
-    ordering = ('-status', 'name')  # Completed (published) first, then Draft
+    ordering = ('-status', 'name')
 
-    # ─ Bulk Actions ─
-    actions = ['bulk_unpublish', 'bulk_publish']
-
-    @admin.action(description='⏸ Unpublish selected colleges (set to Draft)')
-    def bulk_unpublish(self, request, queryset):
-        count = 0
-        for college in queryset:
-            college.status = 'draft'
-            college.save(update_fields=['status'])
-            count += 1
-        self.message_user(request, f'✅ {count} college(s) set to Draft (unpublished).')
-
-    @admin.action(description='✅ Publish selected colleges (set to Completed)')
-    def bulk_publish(self, request, queryset):
-        count = 0
-        for college in queryset:
-            college.status = 'completed'
-            college.save(update_fields=['status'])
-            count += 1
-        self.message_user(request, f'✅ {count} college(s) set to Completed (published).')
-
-    # ─ Detail View / Tab Configuration ─
-    # Jazzmin turns these fieldsets into tabs (if changeform_format is horizontal_tabs)
     fieldsets = (
+        ('Governed Audit Control', {
+            'fields': ('emergency_override_reason', ('version', 'is_archived', 'archived_at'), ('last_verified_at', 'next_review_date')),
+        }),
         ('General Information', {
             'fields': (
                 ('name', 'slug'),
                 'logo',
+                'description',
                 ('city', 'district', 'state', 'country'),
+                'address_line',
+                ('latitude', 'longitude'),
                 ('established_year', 'university', 'ownership_type'),
+                ('nirf_rank', 'nirf_year', 'nirf_category'),
                 ('website_url', 'email', 'phone_number'),
                 ('aicte_id', 'rating', 'status'),
             )
@@ -95,95 +134,132 @@ class CollegeAdmin(admin.ModelAdmin):
         }),
     )
 
-    inlines = [
-        CollegeCourseInline,  # Acts as the 'Courses Offered & Placements' tab
-        CollegeImageInline,   # Acts as the 'Media' tab
-        CollegeVideoInline,   # Acts as the 'Videos' tab
-        StudentReviewInline,  # Acts as the 'Reviews' tab
-    ]
+    inlines = [CollegeCourseInline, CollegeImageInline, CollegeVideoInline, StudentReviewInline]
 
-    # ─── Custom Columns ───────────────────────────────────────────────────
+    def has_add_permission(self, request):
+        return bool(request.user and request.user.is_superuser)
+
+    def has_change_permission(self, request, obj=None):
+        return bool(request.user and request.user.is_superuser)
+
+    def has_delete_permission(self, request, obj=None):
+        return bool(request.user and request.user.is_superuser)
+
+    def save_model(self, request, obj, form, change):
+        if not request.user.is_superuser:
+            raise PermissionError("Only superusers may perform direct Admin overrides.")
+        reason = (form.cleaned_data.get('emergency_override_reason') or '').strip()
+        if not change:
+            super().save_model(request, obj, form, change)
+            return
+        changes = {k: form.cleaned_data[k] for k in form.changed_data if k != 'emergency_override_reason' and k in form.cleaned_data}
+        if 'university' in changes:
+            changes['university_id'] = changes.pop('university').id if changes['university'] else None
+        if 'accreditations' in changes:
+            changes['accreditation_ids'] = [a.id for a in changes.pop('accreditations')]
+        if 'facilities' in changes:
+            changes['facility_ids'] = [f.id for f in changes.pop('facilities')]
+        try:
+            CoreCatalogApplyService.apply_direct_admin_change(request.user, obj, changes, reason)
+            self.message_user(
+                request,
+                f"Audited Admin override applied cleanly to '{obj.name}' (Core version bumped & CMS notifications sent).",
+                level=messages.WARNING,
+            )
+        except DjangoValidationError as exc:
+            raise forms.ValidationError(exc.messages)
 
     @admin.display(description='Status', ordering='status')
     def status_badge(self, obj):
-        """Render a colored badge for status: green = completed, red = draft."""
-        if obj.status == 'completed':
+        if obj.is_archived:
+            color, label = '#6c757d', 'Archived'
+        elif obj.status == 'completed':
             color, label = '#28a745', 'Completed'
         else:
             color, label = '#dc3545', 'Draft'
         return format_html(
-            '<span style="background:{}; color:#fff; padding:3px 10px; '
-            'border-radius:12px; font-size:11px; font-weight:600;">{}</span>',
-            color, label,
+            '<span style="background:{}; color:#fff; padding:3px 10px; border-radius:12px; font-size:11px; font-weight:600;">{}</span>',
+            color,
+            label,
         )
 
-    @admin.display(description='Action')
-    def toggle_button(self, obj):
-        """Render a one-click Publish / Unpublish button."""
-        url = reverse('admin:college-toggle-status', args=[obj.pk])
-        if obj.status == 'draft':
-            btn_color, btn_label = '#28a745', '✅ Publish'
-        else:
-            btn_color, btn_label = '#ffc107', '⏸ Unpublish'
+    @admin.display(description='Studio')
+    def studio_link(self, obj):
         return format_html(
-            '<a href="{}" style="background:{}; color:#fff; padding:4px 12px; '
-            'border-radius:6px; text-decoration:none; font-size:12px; '
-            'font-weight:600; white-space:nowrap;">{}</a>',
-            url, btn_color, btn_label,
+            '<a href="/studio/colleges/{}/edit" style="color:#46583b;font-weight:600;">Open in Studio</a>',
+            obj.pk,
         )
 
-    # ─── Custom URLs & Views ──────────────────────────────────────────────
-
-    def get_urls(self):
-        custom_urls = [
-            path(
-                '<int:college_id>/toggle-status/',
-                self.admin_site.admin_view(self.toggle_status_view),
-                name='college-toggle-status',
-            ),
-        ]
-        return custom_urls + super().get_urls()
-
-    def toggle_status_view(self, request, college_id):
-        """Toggle status between draft and completed, then redirect back."""
-        college = get_object_or_404(College, pk=college_id)
-        college.status = 'draft' if college.status == 'completed' else 'completed'
-        college.save(update_fields=['status'])
-        self.message_user(
-            request,
-            f'"{college.name}" is now {college.get_status_display()}.',
-        )
-        return redirect(reverse('admin:colleges_college_changelist'))
-
-
-# ─── Other Model Admins ──────────────────────────────────────────────────────
 
 class CollegeCourseAdmin(admin.ModelAdmin):
-    list_display = ('college', 'course', 'tuition_fee', 'seat_intake')
+    form = AuditedCollegeCourseAdminForm
+    list_display = ('college', 'course', 'tuition_status', 'tuition_fee', 'fee_billing_period', 'seat_intake', 'is_offered', 'version')
+    list_filter = ('tuition_status', 'fee_billing_period', 'is_offered')
     search_fields = ('college__name', 'course__degree__name', 'course__specialization__name')
+    readonly_fields = ('version', 'normalized_annual_tuition', 'tuition_status', 'tuition_fee', 'hostel_fee', 'fee_academic_year', 'updated_at')
+
+    def has_add_permission(self, request):
+        return bool(request.user and request.user.is_superuser)
+
+    def has_change_permission(self, request, obj=None):
+        return bool(request.user and request.user.is_superuser)
+
+    def has_delete_permission(self, request, obj=None):
+        return bool(request.user and request.user.is_superuser)
+
+    def save_model(self, request, obj, form, change):
+        reason = (form.cleaned_data.get('emergency_override_reason') or '').strip()
+        if not change:
+            super().save_model(request, obj, form, change)
+            return
+        changes = {k: form.cleaned_data[k] for k in ('seat_intake', 'cutoff_rank', 'study_mode') if k in form.changed_data}
+        CoreCatalogApplyService.apply_direct_admin_change(request.user, obj, changes, reason)
+
 
 class CourseAdmin(admin.ModelAdmin):
-    list_display = ('degree', 'specialization', 'duration_years')
-    list_filter = ('degree',)
-    search_fields = ('specialization__name', 'degree__name')
+    list_display = ('degree', 'specialization', 'duration_years', 'version', 'is_archived')
+    list_filter = ('degree', 'is_archived')
+    search_fields = ('specialization__name', 'degree__name', 'slug')
     prepopulated_fields = {'slug': ('degree', 'specialization')}
+
+
+class OfferingFeeScheduleAdmin(admin.ModelAdmin):
+    list_display = ('college_course', 'academic_year', 'billing_period', 'tuition_status', 'tuition_amount', 'normalized_annual_tuition', 'is_current')
+    list_filter = ('tuition_status', 'billing_period', 'is_current', 'academic_year')
+    search_fields = ('college_course__college__name', 'college_course__course__specialization__name')
+
+
+class CoursePublicMappingAdmin(admin.ModelAdmin):
+    list_display = ('public_course_id', 'canonical_slug', 'primary_course', 'stream_slug', 'is_active')
+    list_filter = ('stream_slug', 'is_active')
+    search_fields = ('canonical_slug', 'display_name_override', 'primary_course__slug')
+
+
+class CourseAliasAdmin(admin.ModelAdmin):
+    list_display = ('alias_slug', 'course', 'duplicate_of', 'created_at')
+    search_fields = ('alias_slug',)
+
 
 class CareerAdmin(admin.ModelAdmin):
     list_display = ('career_name', 'industry_sector')
     search_fields = ('career_name', 'industry_sector')
     prepopulated_fields = {'slug': ('career_name',)}
 
+
 class SkillAdmin(admin.ModelAdmin):
     list_display = ('skill_name',)
     search_fields = ('skill_name',)
+
 
 class JobAdmin(admin.ModelAdmin):
     list_display = ('job_title', 'associated_career')
     search_fields = ('job_title', 'associated_career__career_name')
 
+
 class PlacementAdmin(admin.ModelAdmin):
     list_display = ('college_course', 'average_salary', 'placement_percentage')
     search_fields = ('college_course__college__name', 'college_course__course__specialization__name')
+
 
 class StudentReviewAdmin(admin.ModelAdmin):
     list_display = ('college_reference', 'reviewer_role', 'rating_score')
@@ -194,16 +270,30 @@ class StudentReviewAdmin(admin.ModelAdmin):
 class UniversityAdmin(admin.ModelAdmin):
     search_fields = ('name',)
 
+
 class FacilityAdmin(admin.ModelAdmin):
     search_fields = ('name',)
+
 
 class AccreditationAdmin(admin.ModelAdmin):
     search_fields = ('body_name', 'grade')
 
+
 class EntranceExamAdmin(admin.ModelAdmin):
     search_fields = ('name',)
 
-# ─── Register All Models ─────────────────────────────────────────────────────
+
+class ExamCutoffAdmin(admin.ModelAdmin):
+    list_display = ('college_course', 'entrance_exam', 'year', 'category', 'gender', 'quota', 'closing_rank')
+    list_filter = ('entrance_exam', 'year', 'category', 'gender', 'quota')
+    search_fields = ('college_course__college__name', 'college_course__course__specialization__name')
+
+
+class CollegeCorrectionReportAdmin(admin.ModelAdmin):
+    list_display = ('college', 'field_name', 'suggested_value', 'status', 'created_at')
+    list_filter = ('status', 'field_name')
+    search_fields = ('college__name', 'suggested_value', 'notes')
+
 
 admin.site.register(University, UniversityAdmin)
 admin.site.register(Facility, FacilityAdmin)
@@ -213,11 +303,17 @@ admin.site.register(Stream)
 admin.site.register(Specialization)
 admin.site.register(Degree)
 admin.site.register(Course, CourseAdmin)
+admin.site.register(CoursePublicMapping, CoursePublicMappingAdmin)
+admin.site.register(CourseAlias, CourseAliasAdmin)
 admin.site.register(College, CollegeAdmin)
 admin.site.register(CollegeImage)
 admin.site.register(CollegeCourse, CollegeCourseAdmin)
+admin.site.register(OfferingFeeSchedule, OfferingFeeScheduleAdmin)
+admin.site.register(SystemVersionCounter)
 admin.site.register(Skill, SkillAdmin)
 admin.site.register(Career, CareerAdmin)
 admin.site.register(Job, JobAdmin)
 admin.site.register(Placement, PlacementAdmin)
 admin.site.register(StudentReview, StudentReviewAdmin)
+admin.site.register(ExamCutoff, ExamCutoffAdmin)
+admin.site.register(CollegeCorrectionReport, CollegeCorrectionReportAdmin)

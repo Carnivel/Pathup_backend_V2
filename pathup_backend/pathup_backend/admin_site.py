@@ -16,7 +16,7 @@ SIDEBAR_GROUPS = [
     },
     {
         "label": "🎯 Admissions & Career",
-        "models": ["EntranceExam", "Career", "Job", "Placement"],
+        "models": ["EntranceExam", "ExamCutoff", "Career", "Job", "Placement"],
     },
     {
         "label": "🏢 Campus & Facilities",
@@ -24,7 +24,7 @@ SIDEBAR_GROUPS = [
     },
     {
         "label": "📸 Media & Reviews",
-        "models": ["CollegeImage", "StudentReview"],
+        "models": ["CollegeImage", "StudentReview", "CollegeCorrectionReport"],
     },
 ]
 

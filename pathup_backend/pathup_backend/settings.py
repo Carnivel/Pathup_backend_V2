@@ -17,11 +17,11 @@ from sentry_sdk.integrations.django import DjangoIntegration
 from sentry_sdk.integrations.celery import CeleryIntegration
 from dotenv import load_dotenv
 
-# Load environment variables from .env file
-load_dotenv()
-
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
+
+# Load environment variables from the backend .env file regardless of CWD
+load_dotenv(BASE_DIR / '.env')
 
 
 # Quick-start development settings - unsuitable for production
@@ -50,6 +50,8 @@ INSTALLED_APPS = [
     'django_filters',
     'corsheaders',
     'colleges',
+    'campus',
+    'cms',
 ]
 
 MIDDLEWARE = [
@@ -105,7 +107,7 @@ CACHES = {
         "LOCATION": "redis://127.0.0.1:6379/1",
         "KEY_PREFIX": "pathup",
         "OPTIONS": {
-"https://da02-103-78-18-195.ngrok-free.app"            "CLIENT_CLASS": "django_redis.client.DefaultClient",
+            "CLIENT_CLASS": "django_redis.client.DefaultClient",
             "CONNECTION_POOL_KWARGS": {"max_connections": 100},
             "IGNORE_EXCEPTIONS": True,
             "COMPRESSOR": "django_redis.compressors.zlib.ZlibCompressor",
@@ -189,6 +191,7 @@ CELERY_TASK_ACKS_LATE = True
 # Queue Management
 CELERY_TASK_ROUTES = {
     'colleges.tasks.*': {'queue': 'search_indexing'},
+    'cms.tasks.*': {'queue': 'default'},
 }
 
 from celery.schedules import crontab
@@ -205,6 +208,21 @@ CELERY_BEAT_SCHEDULE = {
         'schedule': crontab(minute=30, hour='*/6'), # Every 6 hours (offset by 30 mins)
         'options': {'queue': 'search_indexing'}
     },
+    'publish-scheduled-cms-articles': {
+        'task': 'cms.tasks.publish_scheduled_articles',
+        'schedule': crontab(minute='*'),  # Check due scheduled articles every minute
+        'options': {'queue': 'default'}
+    },
+    'sweep-cms-delivery-outbox': {
+        'task': 'cms.tasks.sweep_delivery_outbox',
+        'schedule': crontab(minute='*'),  # Guarantee outbox convergence across Redis/Meili outages
+        'options': {'queue': 'default'}
+    },
+    'purge-unreferenced-cms-assets': {
+        'task': 'cms.tasks.purge_unreferenced_asset_files',
+        'schedule': crontab(minute=15, hour=3),  # Daily 30-day deferred media GC
+        'options': {'queue': 'default'}
+    },
 }
 
 # Global DRF Throttles
@@ -215,9 +233,19 @@ REST_FRAMEWORK = {
     ],
     'DEFAULT_THROTTLE_RATES': {
         'anon': '100/day',
-        'user': '1000/day'
+        'user': '1000/day',
+        'cms_login': '20/hour',
+        'cms_studio': '5000/day',
+        'cms_public': '2000/day',
     }
 }
+
+# CMS Delivery, MFA & Revalidation Integration
+CMS_NEXT_REVALIDATE_URL = os.environ.get('CMS_NEXT_REVALIDATE_URL', '')
+CMS_REVALIDATE_SECRET = os.environ.get('CMS_REVALIDATE_SECRET', '')
+SERVE_MEDIA_LOCALLY = os.environ.get('SERVE_MEDIA_LOCALLY', 'False').lower() == 'true'
+CMS_ENFORCE_PRIVILEGED_MFA = os.environ.get('CMS_ENFORCE_PRIVILEGED_MFA', 'True').lower() == 'true'
+CMS_MFA_ISSUER = os.environ.get('CMS_MFA_ISSUER', 'PathUp CMS Studio')
 
 # Sentry Monitoring
 if os.environ.get("SENTRY_DSN"):
@@ -284,6 +312,7 @@ JAZZMIN_SETTINGS = {
     "navigation_expanded": True,
     "order_with_respect_to": [
         "auth",
+        "cms",
         "College Core Data",
         "Academic Structure",
         "Admissions & Career",
@@ -360,3 +389,14 @@ X_FRAME_OPTIONS ='DENY'
 SECURE_REFERRER_POLICY = 'strict-origin-when-cross-origin'
 # Trust Cloudflare's HTTPS 
 SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+
+# PathUp CMS Article Editor V2 feature flag (safe rollback & canary controls)
+PATHUP_ARTICLE_EDITOR_V2_ENABLED = os.environ.get('PATHUP_ARTICLE_EDITOR_V2_ENABLED', 'True').strip().lower() in (
+    '1', 'true', 'yes', 'on'
+)
+PATHUP_ARTICLE_EDITOR_V2_ROLES = [
+    r.strip() for r in os.environ.get('PATHUP_ARTICLE_EDITOR_V2_ROLES', '').split(',') if r.strip()
+]
+PATHUP_ARTICLE_EDITOR_V2_USERNAMES = [
+    u.strip() for u in os.environ.get('PATHUP_ARTICLE_EDITOR_V2_USERNAMES', '').split(',') if u.strip()
+]
