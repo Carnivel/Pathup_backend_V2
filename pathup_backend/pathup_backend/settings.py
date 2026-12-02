@@ -243,6 +243,7 @@ REST_FRAMEWORK = {
 # CMS Delivery, MFA & Revalidation Integration
 CMS_NEXT_REVALIDATE_URL = os.environ.get('CMS_NEXT_REVALIDATE_URL', '')
 CMS_REVALIDATE_SECRET = os.environ.get('CMS_REVALIDATE_SECRET', '')
+CMS_WEBHOOK_ENCRYPTION_KEYS = os.environ.get('CMS_WEBHOOK_ENCRYPTION_KEYS', '')
 SERVE_MEDIA_LOCALLY = os.environ.get('SERVE_MEDIA_LOCALLY', 'False').lower() == 'true'
 CMS_ENFORCE_PRIVILEGED_MFA = os.environ.get('CMS_ENFORCE_PRIVILEGED_MFA', 'True').lower() == 'true'
 CMS_MFA_ISSUER = os.environ.get('CMS_MFA_ISSUER', 'PathUp CMS Studio')

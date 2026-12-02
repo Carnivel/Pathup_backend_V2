@@ -222,17 +222,25 @@ def bump_public_cms_cache_version() -> int:
             return 1
 
 
-def _schedule_post_commit_delivery(slugs: list[str], action: str):
+def _schedule_post_commit_delivery(slugs: list[str], action: str, *, webhook_outbox_ids: list[int] | None = None):
     unique_slugs = [s for s in dict.fromkeys(slugs) if s]
+    now = timezone.now()
+    paths = ['/guides', '/sitemap.xml'] + [f"/guides/{s}" for s in unique_slugs]
+    from .models import DeliveryOutboxEvent
+    from .outbox import schedule_outbox_delivery
+
+    reval_ob = DeliveryOutboxEvent.objects.create(
+        event_type=DeliveryOutboxEvent.EVENT_NEXT_REVALIDATE,
+        dedupe_key=f"cms_art:{action}:{now.timestamp()}"[:160],
+        payload={'paths': paths, 'slugs': unique_slugs, 'action': action},
+        status=DeliveryOutboxEvent.STATUS_PENDING,
+        next_retry_at=now,
+    )
+    all_outbox_ids = [reval_ob.id] + list(webhook_outbox_ids or [])
 
     def _dispatch():
         bump_public_cms_cache_version()
-        if getattr(settings, 'CMS_NEXT_REVALIDATE_URL', ''):
-            try:
-                from .tasks import trigger_next_revalidation
-                trigger_next_revalidation.delay(unique_slugs, action)
-            except Exception as exc:
-                logger.warning("Could not enqueue Next.js CMS revalidation task: %s", exc)
+        schedule_outbox_delivery(all_outbox_ids)
 
     transaction.on_commit(_dispatch)
 
@@ -1364,7 +1372,18 @@ def publish_article_revision(
             metadata={'article_id': article.id, 'revision_id': revision.id, 'action': 'publish_override'},
         )
 
-    _schedule_post_commit_delivery(affected_slugs, 'publish')
+    from .webhooks import queue_webhooks_for_event
+    wh_ids = queue_webhooks_for_event(
+        'article.published',
+        f"article.published:art:{article.id}:rev:{revision.id}",
+        {
+            'article_id': article.id,
+            'slug': article.slug,
+            'revision_id': revision.id,
+            'revision_number': revision.revision_number,
+        },
+    )
+    _schedule_post_commit_delivery(affected_slugs, 'publish', webhook_outbox_ids=wh_ids)
     return article
 
 

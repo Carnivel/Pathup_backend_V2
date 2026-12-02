@@ -63,24 +63,53 @@ def trigger_next_revalidation(self, slugs: list[str], action: str):
 
 
 @shared_task(queue='default')
-def process_delivery_outbox_batch(outbox_ids: list[int]):
-    """Deliver a specific list of transactional DeliveryOutboxEvent IDs immediately after commit."""
-    from .outbox import deliver_outbox_event
+def process_delivery_outbox_batch(outbox_ids: list[int], trigger_source: str = 'auto', initiated_by_id: int | None = None):
+    """Deliver bounded transactional DeliveryOutboxEvent IDs inside the batch wall-clock budget."""
+    import time
+    from django.contrib.auth import get_user_model
+    from .outbox import (
+        BATCH_WALL_BUDGET_SECONDS,
+        FINALIZE_RESERVE_SECONDS,
+        HANDLER_DEADLINE_SECONDS,
+        MIN_REMAINING_FOR_CLAIM_SECONDS,
+        deliver_outbox_event_detailed,
+    )
 
+    initiated_by = None
+    if initiated_by_id:
+        User = get_user_model()
+        initiated_by = User.objects.filter(pk=initiated_by_id).first()
+
+    batch_deadline = time.monotonic() + BATCH_WALL_BUDGET_SECONDS
     ok = 0
     for oid in outbox_ids:
-        if deliver_outbox_event(oid):
+        if (batch_deadline - time.monotonic()) < MIN_REMAINING_FOR_CLAIM_SECONDS:
+            break
+        per_event_deadline = min(
+            time.monotonic() + HANDLER_DEADLINE_SECONDS,
+            batch_deadline - FINALIZE_RESERVE_SECONDS,
+        )
+        res = deliver_outbox_event_detailed(
+            oid,
+            trigger_source=trigger_source,
+            initiated_by=initiated_by,
+            handler_deadline=per_event_deadline,
+        )
+        if res.get('succeeded'):
             ok += 1
     return f"Processed {len(outbox_ids)} outbox event(s); succeeded={ok}."
 
 
 @shared_task(queue='default')
-def sweep_delivery_outbox(limit: int = 100):
-    """Periodic Celery Beat recovery sweeper retrying due PENDING/FAILED DeliveryOutboxEvents."""
+def sweep_delivery_outbox(limit: int = 25):
+    """Periodic Celery Beat recovery sweeper retrying due PENDING/FAILED and expired PROCESSING rows."""
     from .outbox import sweep_due_outbox_events
 
-    res = sweep_due_outbox_events(limit=limit)
-    return f"Swept {res['processed']} due outbox event(s): succeeded={res['succeeded']}, deferred={res['deferred']}."
+    res = sweep_due_outbox_events(limit=limit, trigger_source='sweep')
+    return (
+        f"Swept {res['processed']} due outbox event(s): "
+        f"succeeded={res['succeeded']}, deferred={res['deferred']}, stopped_early={res['stopped_early']}."
+    )
 
 
 @shared_task(queue='default')

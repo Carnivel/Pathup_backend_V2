@@ -1,3 +1,4 @@
+from django.db import transaction
 from django.utils import timezone
 from django.utils.text import slugify
 from rest_framework import serializers, status
@@ -7,7 +8,9 @@ from rest_framework.views import APIView
 
 from colleges.tasks import precompute_seo_aggregates
 from .blocks import validate_and_normalize_blocks
-from .models import NotFoundEvent, RedirectRule, SEOLandingPage, StaticPage
+from .models import DeliveryOutboxEvent, NotFoundEvent, RedirectRule, SEOLandingPage, StaticPage
+from .outbox import schedule_outbox_delivery
+from .webhooks import queue_webhooks_for_event
 from .permissions import CanManageSEO, IsCMSStaff
 from .seo_services import (
     invalidate_redirect_manifest,
@@ -158,6 +161,22 @@ class PublicStaticPageDetailView(APIView):
 # ─── Studio Phase 4 Endpoints ────────────────────────────────────────────────
 
 
+def _queue_seo_revalidation(paths: list[str], *, key_prefix: str) -> None:
+    """Create a transactional NEXT_REVALIDATE outbox event and schedule post-commit delivery."""
+    unique_paths = [p for p in dict.fromkeys(paths) if p]
+    if not unique_paths:
+        return
+    now = timezone.now()
+    ob = DeliveryOutboxEvent.objects.create(
+        event_type=DeliveryOutboxEvent.EVENT_NEXT_REVALIDATE,
+        dedupe_key=f"{key_prefix}:{now.timestamp()}"[:160],
+        payload={'paths': unique_paths},
+        status=DeliveryOutboxEvent.STATUS_PENDING,
+        next_retry_at=now,
+    )
+    transaction.on_commit(lambda oid=ob.id: schedule_outbox_delivery([oid]))
+
+
 class StudioSEOLandingPageListCreateView(StudioBaseAPIView):
     permission_classes = [IsCMSStaff, CanManageSEO]
 
@@ -172,21 +191,34 @@ class StudioSEOLandingPageListCreateView(StudioBaseAPIView):
         status_val = data.get('status', 'DRAFT')
         if status_val not in ('DRAFT', 'PUBLISHED', 'ARCHIVED'):
             status_val = 'DRAFT'
-        page = SEOLandingPage.objects.create(
-            slug=slug,
-            title=str(data.get('title') or slug)[:200],
-            h1_title=str(data.get('h1_title') or '')[:220],
-            intro_copy=str(data.get('intro_copy') or ''),
-            filter_criteria=data.get('filter_criteria') if isinstance(data.get('filter_criteria'), dict) else {},
-            seo_title=str(data.get('seo_title') or '')[:160],
-            seo_description=str(data.get('seo_description') or '')[:320],
-            canonical_path=str(data.get('canonical_path') or '')[:255],
-            noindex=bool(data.get('noindex', False)),
-            schema_types=data.get('schema_types') if isinstance(data.get('schema_types'), list) else ['ItemList'],
-            status=status_val,
-            published_at=timezone.now() if status_val == 'PUBLISHED' else None,
-            created_by=request.user,
-        )
+        with transaction.atomic():
+            page = SEOLandingPage.objects.create(
+                slug=slug,
+                title=str(data.get('title') or slug)[:200],
+                h1_title=str(data.get('h1_title') or '')[:220],
+                intro_copy=str(data.get('intro_copy') or ''),
+                filter_criteria=data.get('filter_criteria') if isinstance(data.get('filter_criteria'), dict) else {},
+                seo_title=str(data.get('seo_title') or '')[:160],
+                seo_description=str(data.get('seo_description') or '')[:320],
+                canonical_path=str(data.get('canonical_path') or '')[:255],
+                noindex=bool(data.get('noindex', False)),
+                schema_types=data.get('schema_types') if isinstance(data.get('schema_types'), list) else ['ItemList'],
+                status=status_val,
+                published_at=timezone.now() if status_val == 'PUBLISHED' else None,
+                created_by=request.user,
+            )
+            if status_val == 'PUBLISHED':
+                _queue_seo_revalidation(
+                    [f"/explore/{page.slug}", '/sitemap.xml'],
+                    key_prefix=f"seo_page:create:{page.id}",
+                )
+                wh_ids = queue_webhooks_for_event(
+                    'seo_page.published',
+                    f"seo_page.published:seo:{page.id}:{page.updated_at.timestamp() if page.updated_at else timezone.now().timestamp()}",
+                    {'page_id': page.id, 'slug': page.slug, 'noindex': page.noindex},
+                )
+                if wh_ids:
+                    transaction.on_commit(lambda ids=list(wh_ids): schedule_outbox_delivery(ids))
         return Response(SEOLandingPageSerializer(page).data, status=status.HTTP_201_CREATED)
 
 
@@ -195,33 +227,74 @@ class StudioSEOLandingPageDetailView(StudioBaseAPIView):
 
     @handle_cms_errors
     def patch(self, request, page_id):
-        page = SEOLandingPage.objects.filter(pk=page_id).first()
-        if not page:
-            return Response({'code': 'not_found', 'message': 'Landing page not found.'}, status=404)
-        data = request.data or {}
-        if 'slug' in data and data['slug']:
-            page.slug = validate_landing_page_slug(data['slug'], instance_id=page.id)
-        for field, max_len in (('title', 200), ('h1_title', 220), ('seo_title', 160), ('seo_description', 320), ('canonical_path', 255)):
-            if field in data and data[field] is not None:
-                setattr(page, field, str(data[field])[:max_len])
-        if 'intro_copy' in data and data['intro_copy'] is not None:
-            page.intro_copy = str(data['intro_copy'])
-        if 'filter_criteria' in data and isinstance(data['filter_criteria'], dict):
-            page.filter_criteria = data['filter_criteria']
-        if 'noindex' in data:
-            page.noindex = bool(data['noindex'])
-        if 'status' in data and data['status'] in ('DRAFT', 'PUBLISHED', 'ARCHIVED'):
-            page.status = data['status']
-            if page.status == 'PUBLISHED' and not page.published_at:
-                page.published_at = timezone.now()
-        page.save()
+        with transaction.atomic():
+            page = SEOLandingPage.objects.select_for_update().filter(pk=page_id).first()
+            if not page:
+                return Response({'code': 'not_found', 'message': 'Landing page not found.'}, status=404)
+            old_slug = page.slug
+            old_status = page.status
+            data = request.data or {}
+            if 'slug' in data and data['slug']:
+                page.slug = validate_landing_page_slug(data['slug'], instance_id=page.id)
+            for field, max_len in (('title', 200), ('h1_title', 220), ('seo_title', 160), ('seo_description', 320), ('canonical_path', 255)):
+                if field in data and data[field] is not None:
+                    setattr(page, field, str(data[field])[:max_len])
+            if 'intro_copy' in data and data['intro_copy'] is not None:
+                page.intro_copy = str(data['intro_copy'])
+            if 'filter_criteria' in data and isinstance(data['filter_criteria'], dict):
+                page.filter_criteria = data['filter_criteria']
+            if 'noindex' in data:
+                page.noindex = bool(data['noindex'])
+            if 'status' in data and data['status'] in ('DRAFT', 'PUBLISHED', 'ARCHIVED'):
+                page.status = data['status']
+                if page.status == 'PUBLISHED' and not page.published_at:
+                    page.published_at = timezone.now()
+            page.save()
+
+            slug_changed = page.slug != old_slug
+            was_or_is_live = (old_status == 'PUBLISHED') or (page.status == 'PUBLISHED')
+            if slug_changed and old_status == 'PUBLISHED':
+                upsert_redirect_rule(
+                    source_path=f"/explore/{old_slug}",
+                    target_path=f"/explore/{page.slug}",
+                    status_code=301,
+                    is_active=True,
+                    note=f"Auto-redirect from renamed SEO landing page #{page.id}",
+                    actor=request.user,
+                )
+            elif old_status == 'PUBLISHED' and page.status != 'PUBLISHED':
+                invalidate_redirect_manifest()
+
+            if was_or_is_live:
+                reval_paths = [f"/explore/{page.slug}", '/sitemap.xml']
+                if slug_changed:
+                    reval_paths.insert(0, f"/explore/{old_slug}")
+                _queue_seo_revalidation(reval_paths, key_prefix=f"seo_page:patch:{page.id}")
+            if page.status == 'PUBLISHED':
+                wh_ids = queue_webhooks_for_event(
+                    'seo_page.published',
+                    f"seo_page.published:seo:{page.id}:{page.updated_at.timestamp() if page.updated_at else timezone.now().timestamp()}",
+                    {'page_id': page.id, 'slug': page.slug, 'noindex': page.noindex},
+                )
+                if wh_ids:
+                    transaction.on_commit(lambda ids=list(wh_ids): schedule_outbox_delivery(ids))
+
         return Response(SEOLandingPageSerializer(page).data)
 
     def delete(self, request, page_id):
-        page = SEOLandingPage.objects.filter(pk=page_id).first()
-        if not page:
-            return Response({'code': 'not_found', 'message': 'Landing page not found.'}, status=404)
-        page.delete()
+        with transaction.atomic():
+            page = SEOLandingPage.objects.select_for_update().filter(pk=page_id).first()
+            if not page:
+                return Response({'code': 'not_found', 'message': 'Landing page not found.'}, status=404)
+            old_slug = page.slug
+            was_published = (page.status == 'PUBLISHED')
+            page.delete()
+            if was_published:
+                invalidate_redirect_manifest()
+                _queue_seo_revalidation(
+                    [f"/explore/{old_slug}", '/sitemap.xml'],
+                    key_prefix=f"seo_page:del:{page_id}",
+                )
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 

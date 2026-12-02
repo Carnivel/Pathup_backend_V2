@@ -2,46 +2,70 @@ import time
 from celery import shared_task
 from celery.exceptions import Retry
 from .models import College
-from .search_service import format_college_for_search, get_meilisearch_client
+from .search_service import (
+    acquire_meili_write_swap_lock,
+    format_college_for_search,
+    get_meilisearch_client,
+    rebuild_colleges_index,
+    release_rebuild_lock_token,
+)
 
 @shared_task(bind=True, queue='search_indexing', autoretry_for=(Exception,), retry_kwargs={'max_retries': 5, 'countdown': 2})
 def bulk_update_colleges_in_meilisearch(self, college_ids_list):
     """
-    Asynchronously bulk push a list of college IDs to Meilisearch.
-    This pattern ensures high performance during massive data imports.
+    Asynchronously bulk push a list of college IDs to Meilisearch under the shared write/swap lock.
     """
     colleges = College.published.prefetch_related(
         'offered_courses__course__degree',
         'offered_courses__course__specialization',
         'reviews'
     ).filter(id__in=college_ids_list)
-    
-    if not colleges.exists():
-        return f"No colleges found for processing."
 
-    # Serialize objects into minimal RAM footprint documents
+    if not colleges.exists():
+        return "No colleges found for processing."
+
     documents = [format_college_for_search(college) for college in colleges]
 
     client = get_meilisearch_client()
     try:
-        index = client.get_index('colleges')
-        task = index.add_documents(documents)
-        return f"Meilisearch Task {task.task_uid} queued for {len(documents)} documents."
+        with acquire_meili_write_swap_lock(wait_timeout=10.0) as lock_handle:
+            lock_handle.ensure_owned()
+            index = client.get_index('colleges')
+            task = index.add_documents(documents)
+            uid = task.get('taskUid') if isinstance(task, dict) else getattr(task, 'task_uid', None)
+            if uid is not None:
+                client.wait_for_task(uid, timeout_in_ms=8000)
+        return f"Meilisearch Task {uid} synced for {len(documents)} documents."
     except Exception as exc:
-        # If Meilisearch is down, Celery naturally retries with exponential backoff
         raise self.retry(exc=exc, countdown=2 ** self.request.retries)
 
-@shared_task(queue='search_indexing')
-def remove_college_from_meilisearch(college_id):
+
+@shared_task(bind=True, queue='search_indexing', autoretry_for=(Exception,), retry_kwargs={'max_retries': 5, 'countdown': 2})
+def remove_college_from_meilisearch(self, college_id):
     """
-    Removes a college from the index when deleted from the DB.
+    Removes a college from the index under the shared write/swap lock when unpublished/deleted.
     """
     client = get_meilisearch_client()
     try:
-        index = client.get_index('colleges')
-        index.delete_document(str(college_id))
-    except Exception:
-        pass # If it's already deleted or index missing, silent pass
+        with acquire_meili_write_swap_lock(wait_timeout=10.0) as lock_handle:
+            lock_handle.ensure_owned()
+            index = client.get_index('colleges')
+            task = index.delete_document(str(college_id))
+            uid = task.get('taskUid') if isinstance(task, dict) else getattr(task, 'task_uid', None)
+            if uid is not None:
+                client.wait_for_task(uid, timeout_in_ms=8000)
+    except Exception as exc:
+        raise self.retry(exc=exc, countdown=2 ** self.request.retries)
+
+
+@shared_task(bind=True, queue='search_indexing', soft_time_limit=1500, time_limit=1800)
+def run_meilisearch_reindex_job(self, job_id: int, lock_token: str = ''):
+    """Background temporary-index build + atomic swap job for Studio / CLI."""
+    try:
+        return rebuild_colleges_index(job_id, lock_token=lock_token)
+    finally:
+        if lock_token:
+            release_rebuild_lock_token(lock_token)
 
 import datetime
 from math import log

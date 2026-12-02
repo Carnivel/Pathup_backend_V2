@@ -111,6 +111,21 @@ from .views_phase4 import (
     StudioStaticPageDetailView,
     StudioStaticPageListCreateView,
 )
+from .views_phase5 import (
+    StudioIntegrationMeilisearchReindexView,
+    StudioIntegrationMeilisearchStatusView,
+    StudioIntegrationOutboxReplayDLQView,
+    StudioIntegrationOutboxRetryEventView,
+    StudioIntegrationOutboxListView,
+    StudioIntegrationOutboxSweepView,
+    StudioIntegrationRevalidateView,
+    StudioIntegrationWebhookDeliveriesView,
+    StudioIntegrationWebhookDeliveryRetryView,
+    StudioIntegrationWebhookDetailView,
+    StudioIntegrationWebhookListCreateView,
+    StudioIntegrationWebhookRotateSecretView,
+    StudioIntegrationWebhookTestView,
+)
 
 urlpatterns = [
     # Authentication & MFA
@@ -233,4 +248,21 @@ urlpatterns = [
     path('studio/seo/precompute/', StudioSEOPrecomputeView.as_view(), name='cms-studio-seo-precompute'),
     path('studio/pages/', StudioStaticPageListCreateView.as_view(), name='cms-studio-pages'),
     path('studio/pages/<int:page_id>/', StudioStaticPageDetailView.as_view(), name='cms-studio-page-detail'),
+
+    # Phase 5 (Milestone 1): Studio Integrations - Outbox, Meilisearch Rebuild & Revalidation
+    path('studio/integrations/outbox/', StudioIntegrationOutboxListView.as_view(), name='cms-studio-int-outbox'),
+    path('studio/integrations/outbox/<int:event_id>/retry/', StudioIntegrationOutboxRetryEventView.as_view(), name='cms-studio-int-outbox-retry'),
+    path('studio/integrations/outbox/sweep/', StudioIntegrationOutboxSweepView.as_view(), name='cms-studio-int-outbox-sweep'),
+    path('studio/integrations/outbox/replay-dead-letters/', StudioIntegrationOutboxReplayDLQView.as_view(), name='cms-studio-int-outbox-replay-dlq'),
+    path('studio/integrations/meilisearch/', StudioIntegrationMeilisearchStatusView.as_view(), name='cms-studio-int-meili-status'),
+    path('studio/integrations/meilisearch/reindex/', StudioIntegrationMeilisearchReindexView.as_view(), name='cms-studio-int-meili-reindex'),
+    path('studio/integrations/revalidate/', StudioIntegrationRevalidateView.as_view(), name='cms-studio-int-revalidate'),
+
+    # Phase 5 (Milestone 2): Transactional Webhooks
+    path('studio/integrations/webhooks/', StudioIntegrationWebhookListCreateView.as_view(), name='cms-studio-int-webhooks'),
+    path('studio/integrations/webhooks/<int:webhook_id>/', StudioIntegrationWebhookDetailView.as_view(), name='cms-studio-int-webhook-detail'),
+    path('studio/integrations/webhooks/<int:webhook_id>/rotate-secret/', StudioIntegrationWebhookRotateSecretView.as_view(), name='cms-studio-int-webhook-rotate'),
+    path('studio/integrations/webhooks/<int:webhook_id>/test/', StudioIntegrationWebhookTestView.as_view(), name='cms-studio-int-webhook-test'),
+    path('studio/integrations/webhooks/<int:webhook_id>/deliveries/', StudioIntegrationWebhookDeliveriesView.as_view(), name='cms-studio-int-webhook-deliveries'),
+    path('studio/integrations/webhooks/deliveries/<uuid:delivery_id>/retry/', StudioIntegrationWebhookDeliveryRetryView.as_view(), name='cms-studio-int-webhook-delivery-retry'),
 ]

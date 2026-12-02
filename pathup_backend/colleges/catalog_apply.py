@@ -296,6 +296,8 @@ class CoreCatalogApplyService:
             EditorialAuditLog,
         )
         from cms.outbox import schedule_outbox_delivery
+        from cms.webhooks import queue_webhooks_for_event
+        from .search_service import record_search_mutation
 
         proposal = DataProposal.objects.select_for_update().get(pk=proposal_id)
 
@@ -332,8 +334,10 @@ class CoreCatalogApplyService:
             affected_college_ids.add(target.id)
             if target.status == 'completed' and not target.is_archived:
                 outbox_events.append((DeliveryOutboxEvent.EVENT_MEILI_UPSERT, {'college_id': target.id}, f"meili:col:{target.id}:v{target.version}"))
+                record_search_mutation([target.id], action='upsert')
             else:
                 outbox_events.append((DeliveryOutboxEvent.EVENT_MEILI_DELETE, {'college_id': target.id}, f"meili_del:col:{target.id}:v{target.version}"))
+                record_search_mutation([target.id], action='delete')
             revalidate_paths = ['/colleges', '/compare', '/fee-atlas', '/predictor', '/sitemap.xml']
             if target.slug:
                 revalidate_paths.append(f"/colleges/{target.slug}")
@@ -355,6 +359,7 @@ class CoreCatalogApplyService:
                 parent_col = College.objects.filter(pk=target.college_id).first()
                 if parent_col and parent_col.status == 'completed' and not parent_col.is_archived:
                     outbox_events.append((DeliveryOutboxEvent.EVENT_MEILI_UPSERT, {'college_id': parent_col.id}, f"meili:col:{parent_col.id}:cc{target.id}:v{target.version}"))
+                    record_search_mutation([parent_col.id], action='upsert')
                 if parent_col and parent_col.slug:
                     outbox_events.append((DeliveryOutboxEvent.EVENT_NEXT_REVALIDATE, {'paths': [f"/colleges/{parent_col.slug}", '/compare', '/fee-atlas', '/predictor']}, f"next:cc:{target.id}:v{target.version}"))
 
@@ -373,7 +378,10 @@ class CoreCatalogApplyService:
             for pub_id in new_snapshot.get('public_course_ids', []):
                 revalidate_paths.append(f"/courses/{pub_id}")
             outbox_events.append((DeliveryOutboxEvent.EVENT_NEXT_REVALIDATE, {'paths': revalidate_paths}, f"next:crs:{target.id}:v{target.version}"))
-            for cid in sorted(col_ids)[:50]:
+            sorted_col_ids = sorted(col_ids)
+            if sorted_col_ids:
+                record_search_mutation(sorted_col_ids, action='upsert')
+            for cid in sorted_col_ids:
                 outbox_events.append((DeliveryOutboxEvent.EVENT_MEILI_UPSERT, {'college_id': cid}, f"meili:crs:{target.id}:col:{cid}:v{target.version}"))
 
         else:
@@ -450,6 +458,15 @@ class CoreCatalogApplyService:
                 next_retry_at=now,
             )
             created_outbox_ids.append(ob.id)
+
+        if proposal.target_type == DataProposal.TARGET_COLLEGE and target.status == 'completed' and not target.is_archived:
+            created_outbox_ids.extend(
+                queue_webhooks_for_event(
+                    'college.published',
+                    f"college.published:col:{target.id}:v{target.version}",
+                    {'college_id': target.id, 'slug': target.slug, 'version': target.version},
+                )
+            )
 
         # Notify proposer/contributors cleanly
         recipient_ids = {cid for cid in [proposal.created_by_id, proposal.submitted_by_id] if cid and cid != (actor.id if actor else None)}
@@ -948,6 +965,8 @@ class CoreCatalogApplyService:
         from django.contrib.auth import get_user_model
         from cms.models import CMSNotification, CoreVersionSnapshot, DeliveryOutboxEvent, EditorialAuditLog
         from cms.outbox import schedule_outbox_delivery
+        from cms.webhooks import queue_webhooks_for_event
+        from .search_service import record_search_mutation
 
         if not actor or not getattr(actor, 'is_superuser', False):
             raise PermissionError("Direct admin Core mutations are restricted strictly to Superusers.")
@@ -979,8 +998,10 @@ class CoreCatalogApplyService:
             target_id = college.id
             if college.status == 'completed' and not college.is_archived:
                 outbox_events.append((DeliveryOutboxEvent.EVENT_MEILI_UPSERT, {'college_id': college.id}, f"adm:meili:{college.id}:v{college.version}"))
+                record_search_mutation([college.id], action='upsert')
             else:
                 outbox_events.append((DeliveryOutboxEvent.EVENT_MEILI_DELETE, {'college_id': college.id}, f"adm:mdel:{college.id}:v{college.version}"))
+                record_search_mutation([college.id], action='delete')
             if college.slug:
                 outbox_events.append((DeliveryOutboxEvent.EVENT_NEXT_REVALIDATE, {'paths': ['/colleges', f"/colleges/{college.slug}", '/sitemap.xml']}, f"adm:next:{college.id}:v{college.version}"))
         elif isinstance(target, CollegeCourse):
@@ -998,6 +1019,7 @@ class CoreCatalogApplyService:
             target_id = cc.id
             if cc.college_id:
                 outbox_events.append((DeliveryOutboxEvent.EVENT_MEILI_UPSERT, {'college_id': cc.college_id}, f"adm:meili_cc:{cc.id}:v{cc.version}"))
+                record_search_mutation([cc.college_id], action='upsert')
         elif isinstance(target, Course):
             crs = Course.objects.select_for_update().select_related('degree', 'specialization__stream').get(pk=target.pk)
             before_snap = snapshot_course(crs)
@@ -1013,6 +1035,15 @@ class CoreCatalogApplyService:
             target_type = 'course'
             target_id = crs.id
             outbox_events.append((DeliveryOutboxEvent.EVENT_SEO_AGGREGATES, {'course_ids': [crs.id]}, f"adm:seo_crs:{crs.id}:v{crs.version}"))
+            affected_col_ids = sorted(
+                CollegeCourse.objects.filter(
+                    course=crs, is_offered=True, college__status='completed', college__is_archived=False
+                ).values_list('college_id', flat=True).distinct()
+            )
+            if affected_col_ids:
+                record_search_mutation(affected_col_ids, action='upsert')
+                for cid in affected_col_ids:
+                    outbox_events.append((DeliveryOutboxEvent.EVENT_MEILI_UPSERT, {'college_id': cid}, f"adm:meili_crs:{crs.id}:col:{cid}:v{crs.version}"))
         else:
             raise ValidationError("Unsupported Core model for apply_direct_admin_change.")
 
@@ -1070,6 +1101,15 @@ class CoreCatalogApplyService:
                 next_retry_at=now,
             )
             outbox_ids.append(ob.id)
+
+        if target_type == 'college' and college.status == 'completed' and not college.is_archived:
+            outbox_ids.extend(
+                queue_webhooks_for_event(
+                    'college.published',
+                    f"college.published:col:{college.id}:v{college.version}",
+                    {'college_id': college.id, 'slug': college.slug, 'version': college.version},
+                )
+            )
 
         transaction.on_commit(lambda ids=list(outbox_ids): schedule_outbox_delivery(ids))
         bump_core_cache_version('colleges_public')

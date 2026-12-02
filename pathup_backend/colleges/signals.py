@@ -1,9 +1,16 @@
 import logging
+from django.db import transaction
 from django.db.models.signals import post_delete, post_save
 from django.dispatch import receiver
 
 from .cache_version import bump_core_cache_version
 from .models import College, CollegeCourse, StudentReview
+from .search_service import (
+    acquire_meili_write_swap_lock,
+    format_college_for_search,
+    get_meilisearch_client,
+    record_search_mutation,
+)
 
 logger = logging.getLogger('celery.task')
 
@@ -14,42 +21,60 @@ def invalidate_cache(slug=None):
 
 
 def _sync_college_to_meilisearch(college_ids):
-    """Push published, non-archived colleges to Meilisearch via Celery or synchronous fallback."""
-    try:
-        from .tasks import bulk_update_colleges_in_meilisearch
-        bulk_update_colleges_in_meilisearch.delay(college_ids)
-    except Exception:
-        logger.warning("Celery unavailable, syncing Meilisearch directly.")
+    """Record changelog and push published, non-archived colleges to Meilisearch via Celery or locked fallback."""
+    record_search_mutation(college_ids, action='upsert')
+
+    def _dispatch():
         try:
-            from .search_service import format_college_for_search, get_meilisearch_client
-            client = get_meilisearch_client()
-            index = client.get_index('colleges')
-            colleges = College.published.select_related('university').prefetch_related(
-                'offered_courses__course__degree',
-                'offered_courses__course__specialization',
-                'reviews',
-            ).filter(id__in=college_ids)
-            docs = [format_college_for_search(c) for c in colleges]
-            if docs:
-                index.add_documents(docs)
-        except Exception as exc:
-            logger.error("Direct Meilisearch sync failed: %s", exc)
+            from .tasks import bulk_update_colleges_in_meilisearch
+            bulk_update_colleges_in_meilisearch.delay(list(college_ids))
+        except Exception:
+            logger.warning("Celery unavailable, syncing Meilisearch directly under swap lock.")
+            try:
+                client = get_meilisearch_client()
+                colleges = College.published.select_related('university').prefetch_related(
+                    'offered_courses__course__degree',
+                    'offered_courses__course__specialization',
+                    'reviews',
+                ).filter(id__in=college_ids)
+                docs = [format_college_for_search(c) for c in colleges]
+                if docs:
+                    with acquire_meili_write_swap_lock(wait_timeout=10.0) as lock_handle:
+                        lock_handle.ensure_owned()
+                        index = client.get_index('colleges')
+                        task = index.add_documents(docs)
+                        uid = task.get('taskUid') if isinstance(task, dict) else getattr(task, 'task_uid', None)
+                        if uid is not None:
+                            client.wait_for_task(uid, timeout_in_ms=8000)
+            except Exception as exc:
+                logger.error("Direct Meilisearch sync failed: %s", exc)
+
+    transaction.on_commit(_dispatch)
 
 
 def _remove_college_from_meilisearch(college_id):
-    """Remove draft/archived/deleted colleges from Meilisearch."""
-    try:
-        from .tasks import remove_college_from_meilisearch
-        remove_college_from_meilisearch.delay(college_id)
-    except Exception:
-        logger.warning("Celery unavailable, removing from Meilisearch directly.")
+    """Record changelog and remove draft/archived/deleted colleges from Meilisearch under swap lock."""
+    record_search_mutation([college_id], action='delete')
+
+    def _dispatch():
         try:
-            from .search_service import get_meilisearch_client
-            client = get_meilisearch_client()
-            index = client.get_index('colleges')
-            index.delete_document(str(college_id))
-        except Exception as exc:
-            logger.error("Direct Meilisearch removal failed: %s", exc)
+            from .tasks import remove_college_from_meilisearch
+            remove_college_from_meilisearch.delay(college_id)
+        except Exception:
+            logger.warning("Celery unavailable, removing from Meilisearch directly under swap lock.")
+            try:
+                client = get_meilisearch_client()
+                with acquire_meili_write_swap_lock(wait_timeout=10.0) as lock_handle:
+                    lock_handle.ensure_owned()
+                    index = client.get_index('colleges')
+                    task = index.delete_document(str(college_id))
+                    uid = task.get('taskUid') if isinstance(task, dict) else getattr(task, 'task_uid', None)
+                    if uid is not None:
+                        client.wait_for_task(uid, timeout_in_ms=8000)
+            except Exception as exc:
+                logger.error("Direct Meilisearch removal failed: %s", exc)
+
+    transaction.on_commit(_dispatch)
 
 
 @receiver(post_save, sender=College)

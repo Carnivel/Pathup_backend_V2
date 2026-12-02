@@ -1030,12 +1030,14 @@ class DeliveryOutboxEvent(models.Model):
     EVENT_CORE_CACHE_BUMP = 'core_cache_bump'
     EVENT_SEO_AGGREGATES = 'seo_aggregates_rebuild'
     EVENT_NEXT_REVALIDATE = 'next_revalidate'
+    EVENT_WEBHOOK_DISPATCH = 'webhook_dispatch'
     EVENT_CHOICES = [
         (EVENT_MEILI_UPSERT, 'Meilisearch Upsert'),
         (EVENT_MEILI_DELETE, 'Meilisearch Delete'),
         (EVENT_CORE_CACHE_BUMP, 'Core Cache Version Bump'),
         (EVENT_SEO_AGGREGATES, 'SEO Aggregates Rebuild'),
         (EVENT_NEXT_REVALIDATE, 'Next.js Revalidate'),
+        (EVENT_WEBHOOK_DISPATCH, 'Webhook Dispatch'),
     ]
 
     STATUS_PENDING = 'PENDING'
@@ -1059,6 +1061,12 @@ class DeliveryOutboxEvent(models.Model):
     max_attempts = models.PositiveIntegerField(default=5)
     next_retry_at = models.DateTimeField(db_index=True)
     last_error = models.TextField(blank=True, default='')
+    claim_token = models.CharField(max_length=64, blank=True, default='')
+    processing_started_at = models.DateTimeField(null=True, blank=True)
+    lease_expires_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    last_initiated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name='cms_outbox_actions'
+    )
     created_at = models.DateTimeField(auto_now_add=True, db_index=True)
     processed_at = models.DateTimeField(null=True, blank=True)
 
@@ -1285,3 +1293,168 @@ class StaticPage(models.Model):
 
     def __str__(self):
         return f"/{self.slug} ({self.status})"
+
+
+class DeliveryOutboxAttempt(models.Model):
+    """Per-attempt execution log for DeliveryOutboxEvent diagnostics and auditability."""
+
+    outbox_event = models.ForeignKey(DeliveryOutboxEvent, on_delete=models.CASCADE, related_name='attempt_logs')
+    attempt_number = models.PositiveIntegerField()
+    trigger_source = models.CharField(max_length=24, default='auto')
+    initiated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name='+'
+    )
+    worker_id = models.CharField(max_length=128, blank=True, default='')
+    started_at = models.DateTimeField()
+    finished_at = models.DateTimeField()
+    status = models.CharField(max_length=20)
+    error_message = models.TextField(blank=True, default='')
+
+    class Meta:
+        ordering = ['-attempt_number', '-id']
+
+    def __str__(self):
+        return f"OutboxAttempt(#{self.outbox_event_id} attempt {self.attempt_number}: {self.status})"
+
+
+class SearchReindexJob(models.Model):
+    """Operational tracker for zero-downtime Meilisearch temporary-index rebuilds and swaps."""
+
+    STATUS_QUEUED = 'queued'
+    STATUS_RUNNING = 'running'
+    STATUS_SWAPPING = 'swapping'
+    STATUS_SUCCEEDED = 'succeeded'
+    STATUS_FAILED = 'failed'
+    STATUS_CHOICES = [
+        (STATUS_QUEUED, 'Queued'),
+        (STATUS_RUNNING, 'Running'),
+        (STATUS_SWAPPING, 'Swapping'),
+        (STATUS_SUCCEEDED, 'Succeeded'),
+        (STATUS_FAILED, 'Failed'),
+    ]
+
+    TRIGGER_STUDIO = 'studio'
+    TRIGGER_CLI = 'cli'
+
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default=STATUS_QUEUED, db_index=True)
+    trigger_source = models.CharField(max_length=16, default=TRIGGER_STUDIO)
+    index_name = models.CharField(max_length=64, default='colleges')
+    temp_index_name = models.CharField(max_length=128, blank=True, default='')
+    swap_task_uid = models.PositiveBigIntegerField(null=True, blank=True)
+    initiated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name='+'
+    )
+    total_documents = models.PositiveIntegerField(default=0)
+    indexed_documents = models.PositiveIntegerField(default=0)
+    error_message = models.TextField(blank=True, default='')
+    heartbeat_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    started_at = models.DateTimeField(null=True, blank=True)
+    finished_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        ordering = ['-created_at', '-id']
+
+    def __str__(self):
+        return f"SearchReindexJob(#{self.id} {self.index_name}: {self.status})"
+
+
+class SearchIndexChangeLog(models.Model):
+    """Transactional mutation log capturing College, CollegeCourse, Course & Review search updates."""
+
+    ACTION_UPSERT = 'upsert'
+    ACTION_DELETE = 'delete'
+    ACTION_CHOICES = [
+        (ACTION_UPSERT, 'Upsert'),
+        (ACTION_DELETE, 'Delete'),
+    ]
+
+    college_id = models.PositiveBigIntegerField(db_index=True)
+    action = models.CharField(max_length=16, choices=ACTION_CHOICES, default=ACTION_UPSERT)
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        ordering = ['id']
+
+    def __str__(self):
+        return f"SearchChange(#{self.id} col={self.college_id} {self.action})"
+
+
+class WebhookEndpoint(models.Model):
+    """Outbound webhook subscription with MultiFernet encrypted signing secret at rest."""
+
+    EVENT_COLLEGE_PUBLISHED = 'college.published'
+    EVENT_ARTICLE_PUBLISHED = 'article.published'
+    EVENT_SEO_PAGE_PUBLISHED = 'seo_page.published'
+    EVENT_TEST = 'webhook.test'
+    SUPPORTED_EVENTS = (
+        EVENT_COLLEGE_PUBLISHED,
+        EVENT_ARTICLE_PUBLISHED,
+        EVENT_SEO_PAGE_PUBLISHED,
+    )
+
+    name = models.CharField(max_length=120)
+    url = models.URLField(max_length=500)
+    events = models.JSONField(default=list)
+    encrypted_secret = models.TextField()
+    secret_last4 = models.CharField(max_length=4, default='')
+    is_active = models.BooleanField(default=True, db_index=True)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name='cms_webhook_endpoints'
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['-updated_at', '-id']
+
+    def __str__(self):
+        return f"WebhookEndpoint(#{self.id} {self.name})"
+
+
+class WebhookDelivery(models.Model):
+    """Per-destination durable webhook delivery tied 1:1 to an outbox dispatch event."""
+
+    delivery_id = models.UUIDField(default=uuid.uuid4, unique=True, db_index=True)
+    endpoint = models.ForeignKey(WebhookEndpoint, on_delete=models.CASCADE, related_name='deliveries')
+    source_event_key = models.CharField(max_length=160)
+    outbox_event = models.OneToOneField(DeliveryOutboxEvent, on_delete=models.CASCADE, related_name='webhook_delivery')
+    event_name = models.CharField(max_length=64, db_index=True)
+    payload = models.JSONField(default=dict)
+    status = models.CharField(
+        max_length=20, choices=DeliveryOutboxEvent.STATUS_CHOICES, default=DeliveryOutboxEvent.STATUS_PENDING, db_index=True
+    )
+    attempts = models.PositiveIntegerField(default=0)
+    last_status_code = models.PositiveIntegerField(null=True, blank=True)
+    last_error = models.TextField(blank=True, default='')
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    delivered_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ['-created_at', '-id']
+        constraints = [
+            models.UniqueConstraint(fields=['endpoint', 'source_event_key'], name='uniq_webhook_endpoint_event'),
+        ]
+
+    def __str__(self):
+        return f"WebhookDelivery({self.delivery_id} -> {self.endpoint_id}: {self.status})"
+
+
+class WebhookDeliveryAttempt(models.Model):
+    """Attempt history linked to a stable WebhookDelivery.delivery_id with redacted response snippet."""
+
+    delivery = models.ForeignKey(WebhookDelivery, on_delete=models.CASCADE, related_name='attempt_logs')
+    attempt_number = models.PositiveIntegerField()
+    status_code = models.PositiveIntegerField(null=True, blank=True)
+    success = models.BooleanField(default=False)
+    resolved_ip = models.CharField(max_length=64, blank=True, default='')
+    duration_ms = models.PositiveIntegerField(default=0)
+    response_snippet = models.TextField(blank=True, default='')
+    error_message = models.TextField(blank=True, default='')
+    attempted_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-attempt_number', '-id']
+
+    def __str__(self):
+        return f"WebhookAttempt({self.delivery.delivery_id} #{self.attempt_number}: {self.status_code})"
