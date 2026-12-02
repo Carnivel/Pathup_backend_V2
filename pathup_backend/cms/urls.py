@@ -96,6 +96,21 @@ from .views_phase3 import (
     StudioCourseListView,
     StudioLinkSuggestionsView,
 )
+from .views_phase4 import (
+    PublicNotFoundLogView,
+    PublicRouteResolveView,
+    PublicSEOLandingPageDetailView,
+    PublicSEOLandingPageListView,
+    PublicStaticPageDetailView,
+    StudioNotFoundListUpdateView,
+    StudioRedirectDetailView,
+    StudioRedirectListCreateView,
+    StudioSEOLandingPageDetailView,
+    StudioSEOLandingPageListCreateView,
+    StudioSEOPrecomputeView,
+    StudioStaticPageDetailView,
+    StudioStaticPageListCreateView,
+)
 
 urlpatterns = [
     # Authentication & MFA
@@ -203,4 +218,19 @@ urlpatterns = [
     path('studio/articles/<int:article_id>/scan-links/', StudioArticleLinkScanView.as_view(), name='cms-studio-article-scan-links'),
     path('studio/link-suggestions/', StudioLinkSuggestionsView.as_view(), name='cms-studio-link-suggestions'),
     path('studio/categories/<int:category_id>/', StudioCategoryDetailView.as_view(), name='cms-studio-category-detail'),
+
+    # Phase 4: Public SEO Infrastructure, Redirects, 404 Monitor, Static Pages & Landing Page Builder
+    path('public/resolve-route/', PublicRouteResolveView.as_view(), name='cms-public-resolve-route'),
+    path('public/not-found/', PublicNotFoundLogView.as_view(), name='cms-public-not-found'),
+    path('public/seo-pages/', PublicSEOLandingPageListView.as_view(), name='cms-public-seo-pages'),
+    path('public/seo-pages/<slug:slug>/', PublicSEOLandingPageDetailView.as_view(), name='cms-public-seo-page-detail'),
+    path('public/pages/<slug:slug>/', PublicStaticPageDetailView.as_view(), name='cms-public-static-page-detail'),
+    path('studio/seo/pages/', StudioSEOLandingPageListCreateView.as_view(), name='cms-studio-seo-pages'),
+    path('studio/seo/pages/<int:page_id>/', StudioSEOLandingPageDetailView.as_view(), name='cms-studio-seo-page-detail'),
+    path('studio/seo/redirects/', StudioRedirectListCreateView.as_view(), name='cms-studio-seo-redirects'),
+    path('studio/seo/redirects/<int:rule_id>/', StudioRedirectDetailView.as_view(), name='cms-studio-seo-redirect-detail'),
+    path('studio/seo/not-found/', StudioNotFoundListUpdateView.as_view(), name='cms-studio-seo-not-found'),
+    path('studio/seo/precompute/', StudioSEOPrecomputeView.as_view(), name='cms-studio-seo-precompute'),
+    path('studio/pages/', StudioStaticPageListCreateView.as_view(), name='cms-studio-pages'),
+    path('studio/pages/<int:page_id>/', StudioStaticPageDetailView.as_view(), name='cms-studio-page-detail'),
 ]

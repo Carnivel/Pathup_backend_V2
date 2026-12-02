@@ -277,6 +277,12 @@ class College(models.Model):
     admissions_info = models.JSONField(default=dict, blank=True)
     scholarships_info = models.JSONField(default=list, blank=True)
     college_faqs = models.JSONField(default=list, blank=True)
+    placement_rate = models.DecimalField(max_digits=5, decimal_places=2, blank=True, null=True, help_text="Overall college placement percentage (0-100)")
+    average_salary = models.DecimalField(max_digits=12, decimal_places=2, blank=True, null=True)
+    highest_salary = models.DecimalField(max_digits=12, decimal_places=2, blank=True, null=True)
+    placement_year = models.CharField(max_length=16, blank=True, default='')
+    major_recruiters = models.TextField(blank=True, default='', help_text="Comma-separated top recruiter names")
+    placement_image_url = models.URLField(max_length=500, blank=True, default='', help_text="Optional placement highlight/report image URL")
     seo_title = models.CharField(max_length=255, blank=True, default='')
     seo_description = models.CharField(max_length=320, blank=True, default='')
 

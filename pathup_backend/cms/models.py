@@ -1171,3 +1171,117 @@ class EducationalDataSnapshot(models.Model):
 
     def __str__(self):
         return f"Snapshot {self.entity_type}:{self.entity_id} rev={self.revision_id} stale={self.is_stale}"
+
+
+# ─── Phase 4: Unified Redirects, 404 Monitor, Static Pages & SEO Builder ─────
+
+
+class RedirectRule(models.Model):
+    """Managed 301 / 302 / 410 redirect rule with single-hop chain collapsing."""
+
+    STATUS_CHOICES = [
+        (301, '301 Permanent Redirect'),
+        (302, '302 Temporary Redirect'),
+        (410, '410 Gone (Withdrawn)'),
+    ]
+
+    source_path = models.CharField(max_length=255, unique=True, db_index=True)
+    target_path = models.CharField(max_length=255, blank=True, default='')
+    status_code = models.PositiveSmallIntegerField(choices=STATUS_CHOICES, default=301)
+    is_active = models.BooleanField(default=True, db_index=True)
+    hit_count = models.PositiveIntegerField(default=0)
+    note = models.CharField(max_length=255, blank=True, default='')
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name='cms_redirect_rules'
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['-updated_at', '-id']
+
+    def __str__(self):
+        return f"{self.source_path} -> {self.target_path or 'GONE'} ({self.status_code})"
+
+
+class NotFoundEvent(models.Model):
+    """Aggregated 404 monitor tracking unmatched public paths for redirect triage."""
+
+    path = models.CharField(max_length=255, unique=True, db_index=True)
+    hit_count = models.PositiveIntegerField(default=1)
+    last_referrer = models.CharField(max_length=500, blank=True, default='')
+    last_seen_at = models.DateTimeField(auto_now=True, db_index=True)
+    resolved_redirect = models.ForeignKey(
+        RedirectRule, null=True, blank=True, on_delete=models.SET_NULL, related_name='resolved_not_founds'
+    )
+    is_ignored = models.BooleanField(default=False, db_index=True)
+
+    class Meta:
+        ordering = ['-hit_count', '-last_seen_at']
+
+    def __str__(self):
+        return f"404 {self.path} ({self.hit_count} hits)"
+
+
+class SEOLandingPage(models.Model):
+    """Programmatic /explore/[slug] landing page backed by Core College.published filters."""
+
+    STATUS_CHOICES = [
+        ('DRAFT', 'Draft'),
+        ('PUBLISHED', 'Published'),
+        ('ARCHIVED', 'Archived'),
+    ]
+
+    slug = models.SlugField(max_length=160, unique=True, db_index=True)
+    title = models.CharField(max_length=200)
+    h1_title = models.CharField(max_length=220, blank=True, default='')
+    intro_copy = models.TextField(blank=True, default='')
+    filter_criteria = models.JSONField(default=dict, blank=True)
+    seo_title = models.CharField(max_length=160, blank=True, default='')
+    seo_description = models.CharField(max_length=320, blank=True, default='')
+    canonical_path = models.CharField(max_length=255, blank=True, default='')
+    noindex = models.BooleanField(default=False)
+    schema_types = models.JSONField(default=list, blank=True)
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='DRAFT', db_index=True)
+    published_at = models.DateTimeField(null=True, blank=True)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name='cms_seo_landing_pages'
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['-updated_at', '-id']
+
+    def __str__(self):
+        return f"/explore/{self.slug} ({self.status})"
+
+
+class StaticPage(models.Model):
+    """CMS-managed static informational pages (/about, /admissions, /scholarships)."""
+
+    STATUS_CHOICES = [
+        ('DRAFT', 'Draft'),
+        ('PUBLISHED', 'Published'),
+    ]
+
+    slug = models.SlugField(max_length=120, unique=True, db_index=True)
+    title = models.CharField(max_length=200)
+    subtitle = models.CharField(max_length=320, blank=True, default='')
+    body_blocks = models.JSONField(default=list, blank=True)
+    seo_title = models.CharField(max_length=160, blank=True, default='')
+    seo_description = models.CharField(max_length=320, blank=True, default='')
+    noindex = models.BooleanField(default=False)
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='DRAFT', db_index=True)
+    published_at = models.DateTimeField(null=True, blank=True)
+    updated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name='cms_static_pages'
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['slug']
+
+    def __str__(self):
+        return f"/{self.slug} ({self.status})"

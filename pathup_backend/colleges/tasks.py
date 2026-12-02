@@ -254,5 +254,70 @@ def precompute_seo_aggregates():
         
     pipeline.set("seo:city:all", json.dumps(city_list))
 
+    # 3. Precompute Course Aggregates (seo:course:all + seo:course:{id|slug})
+    from .models import CoursePublicMapping, CourseAlias, CollegeCourse
+    course_list = []
+    mappings = list(
+        CoursePublicMapping.objects.filter(is_active=True)
+        .select_related('primary_course__degree', 'primary_course__specialization__stream')
+        .order_by('public_course_id')
+    )
+    for mp in mappings:
+        course = mp.primary_course
+        alias_ids = list(CourseAlias.objects.filter(duplicate_of=course).values_list('course_id', flat=True))
+        course_ids = [course.id] + alias_ids
+        offerings = list(
+            CollegeCourse.objects.filter(
+                course_id__in=course_ids,
+                is_offered=True,
+                college__status='completed',
+                college__is_archived=False,
+            ).select_related('college')
+        )
+        col_ids = {cc.college_id for cc in offerings}
+        state_counts = Counter(cc.college.state for cc in offerings if cc.college.state)
+        tuitions = sorted(
+            float(cc.normalized_annual_tuition)
+            for cc in offerings
+            if cc.tuition_status == 'known' and cc.normalized_annual_tuition is not None
+        )
+        median_tuition = None
+        if tuitions:
+            mid = len(tuitions) // 2
+            median_tuition = tuitions[mid] if len(tuitions) % 2 == 1 else round((tuitions[mid - 1] + tuitions[mid]) / 2, 2)
+        course_name = mp.display_name_override or str(course)
+        course_payload = {
+            "public_course_id": mp.public_course_id,
+            "slug": mp.canonical_slug,
+            "name": course_name,
+            "stream": mp.stream_slug,
+            "total_colleges": len(col_ids),
+            "avg_tuition": round(sum(tuitions) / len(tuitions), 2) if tuitions else None,
+            "median_tuition": median_tuition,
+            "state_breakdown": [
+                {"state": st, "count": cnt, "slug": st.lower().replace(" ", "-")}
+                for st, cnt in state_counts.most_common(12)
+            ],
+            "updated_at": mp.updated_at.isoformat() if mp.updated_at else None,
+            "seo": {
+                "meta_title": f"{course_name} Colleges in India 2026 - Fees, Cutoffs & Admissions",
+                "meta_description": f"Compare {len(col_ids)} colleges offering {course_name} across India with verified annual fees and admissions.",
+                "canonical_url": f"/courses/{mp.public_course_id}",
+            },
+        }
+        serialized_course = json.dumps(course_payload)
+        pipeline.set(f"seo:course:{mp.public_course_id}", serialized_course)
+        pipeline.set(f"seo:course:{mp.canonical_slug}", serialized_course)
+        course_list.append({
+            "public_course_id": mp.public_course_id,
+            "slug": mp.canonical_slug,
+            "name": course_name,
+            "stream": mp.stream_slug,
+            "total_colleges": len(col_ids),
+            "median_tuition": median_tuition,
+            "updated_at": course_payload["updated_at"],
+        })
+
+    pipeline.set("seo:course:all", json.dumps(course_list))
     pipeline.execute()
-    return f"SEO aggregates updated: {len(state_list)} states, {len(city_list)} cities."
+    return f"SEO aggregates updated: {len(state_list)} states, {len(city_list)} cities, {len(course_list)} courses."

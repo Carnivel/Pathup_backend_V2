@@ -116,24 +116,33 @@ def compute_reviews_summary(college):
 
 
 def compute_placements_summary(college):
-    """Aggregate placement stats from Placement records and CollegeCourse fallbacks."""
+    """Aggregate placement stats prioritizing college-level fields, falling back to Placement/CollegeCourse."""
     offerings = list(college.offered_courses.all())
     placement_rows = [p for cc in offerings for p in cc.placements.all()]
 
     rates = [float(p.placement_percentage) for p in placement_rows if p.placement_percentage is not None]
     if not rates:
         rates = [float(cc.placement_rate) for cc in offerings if cc.placement_rate is not None]
+    college_rate = float(college.placement_rate) if getattr(college, 'placement_rate', None) is not None else None
 
     avgs = [float(p.average_salary) for p in placement_rows if p.average_salary is not None]
     if not avgs:
         avgs = [float(cc.average_salary) for cc in offerings if cc.average_salary is not None]
+    college_avg = float(college.average_salary) if getattr(college, 'average_salary', None) is not None else None
 
     highs = [float(p.highest_salary) for p in placement_rows if p.highest_salary is not None]
     if not highs:
         highs = [float(cc.highest_salary) for cc in offerings if cc.highest_salary is not None]
+    college_high = float(college.highest_salary) if getattr(college, 'highest_salary', None) is not None else None
 
     recruiters = []
     seen = set()
+    if getattr(college, 'major_recruiters', ''):
+        for item in college.major_recruiters.split(','):
+            name = item.strip()
+            if name and name.lower() not in seen:
+                seen.add(name.lower())
+                recruiters.append(name)
     for p in placement_rows:
         if p.major_recruiters:
             for item in p.major_recruiters.split(','):
@@ -143,9 +152,11 @@ def compute_placements_summary(college):
                     recruiters.append(name)
 
     return {
-        'avg_placement_rate': round(sum(rates) / len(rates), 1) if rates else None,
-        'avg_salary': round(sum(avgs) / len(avgs), 2) if avgs else None,
-        'highest_salary': max(highs) if highs else None,
+        'avg_placement_rate': round(college_rate, 1) if college_rate is not None else (round(sum(rates) / len(rates), 1) if rates else None),
+        'avg_salary': round(college_avg, 2) if college_avg is not None else (round(sum(avgs) / len(avgs), 2) if avgs else None),
+        'highest_salary': round(college_high, 2) if college_high is not None else (max(highs) if highs else None),
+        'placement_year': getattr(college, 'placement_year', '') or '',
+        'placement_image_url': (getattr(college, 'placement_image_url', '') or '').strip(),
         'recruiters': recruiters,
     }
 
@@ -297,6 +308,8 @@ class CollegeSerializer(serializers.ModelSerializer):
             'address_line', 'latitude', 'longitude', 'description',
             'nirf_rank', 'nirf_year', 'nirf_category',
             'admissions_info', 'scholarships_info', 'college_faqs',
+            'placement_rate', 'average_salary', 'highest_salary',
+            'placement_year', 'major_recruiters', 'placement_image_url',
             'seo_title', 'seo_description', 'last_verified_at', 'version',
             'established_year', 'university', 'ownership_type', 'website_url',
             'email', 'phone_number', 'rating', 'slug', 'logo', 'logo_url',

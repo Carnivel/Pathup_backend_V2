@@ -72,6 +72,12 @@ def snapshot_college(college: College) -> dict:
         'admissions_info': college.admissions_info or {},
         'scholarships_info': college.scholarships_info or [],
         'college_faqs': college.college_faqs or [],
+        'placement_rate': str(college.placement_rate) if college.placement_rate is not None else None,
+        'average_salary': str(college.average_salary) if college.average_salary is not None else None,
+        'highest_salary': str(college.highest_salary) if college.highest_salary is not None else None,
+        'placement_year': college.placement_year or '',
+        'major_recruiters': college.major_recruiters or '',
+        'placement_image_url': college.placement_image_url or '',
         'seo_title': college.seo_title or '',
         'seo_description': college.seo_description or '',
         'rating': str(college.rating) if college.rating is not None else None,
@@ -610,6 +616,21 @@ class CoreCatalogApplyService:
             college.scholarships_info = payload['scholarships_info']
         if 'college_faqs' in payload and isinstance(payload['college_faqs'], list):
             college.college_faqs = payload['college_faqs']
+        if 'placement_rate' in payload:
+            college.placement_rate = _dec_or_none(payload['placement_rate'])
+        if 'average_salary' in payload:
+            college.average_salary = _dec_or_none(payload['average_salary'])
+        if 'highest_salary' in payload:
+            college.highest_salary = _dec_or_none(payload['highest_salary'])
+        if 'placement_year' in payload:
+            college.placement_year = (str(payload['placement_year'] or '').strip())[:16]
+        if 'major_recruiters' in payload:
+            college.major_recruiters = str(payload['major_recruiters'] or '').strip()
+        if 'placement_image_url' in payload:
+            raw_img = str(payload['placement_image_url'] or '').strip()
+            if raw_img and not (raw_img.startswith(('http://', 'https://', '/')) and not raw_img.startswith('//')):
+                raise ValueError("placement_image_url must be a valid http(s) or relative path.")
+            college.placement_image_url = raw_img[:500]
 
     @classmethod
     def _sync_college_m2m(cls, college: College, payload: dict):

@@ -25,8 +25,6 @@ class SEOSummaryBaseAPIView(views.APIView):
             pass
         return None
 
-@method_decorator(cache_page(settings.CACHE_TTL * 24), name='get')
-@method_decorator(cache_control(public=True, max_age=settings.CACHE_TTL * 24), name='get')
 class SEOCitySummaryListAPIView(SEOSummaryBaseAPIView):
     def get(self, request, *args, **kwargs):
         data = self.fetch_from_redis("seo:city:all")
@@ -34,8 +32,6 @@ class SEOCitySummaryListAPIView(SEOSummaryBaseAPIView):
             return Response({"results": []})
         return Response({"results": data})
 
-@method_decorator(cache_page(settings.CACHE_TTL * 24), name='get')
-@method_decorator(cache_control(public=True, max_age=settings.CACHE_TTL * 24), name='get')
 class SEOCitySummaryDetailAPIView(SEOSummaryBaseAPIView):
     def get(self, request, city, *args, **kwargs):
         city_slug = city.lower().strip()
@@ -64,16 +60,12 @@ class SEOCitySummaryDetailAPIView(SEOSummaryBaseAPIView):
             
         return Response(data)
 
-@method_decorator(cache_page(settings.CACHE_TTL * 24), name='get')
-@method_decorator(cache_control(public=True, max_age=settings.CACHE_TTL * 24), name='get')
 class SEOStateSummaryListAPIView(SEOSummaryBaseAPIView):
     def get(self, request, *args, **kwargs):
         data = self.fetch_from_redis("seo:state:all")
         if not data: return Response({"results": []})
         return Response({"results": data})
 
-@method_decorator(cache_page(settings.CACHE_TTL * 24), name='get')
-@method_decorator(cache_control(public=True, max_age=settings.CACHE_TTL * 24), name='get')
 class SEOStateSummaryDetailAPIView(SEOSummaryBaseAPIView):
     def get(self, request, state, *args, **kwargs):
         state_slug = state.lower().strip()

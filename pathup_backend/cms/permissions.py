@@ -235,6 +235,14 @@ class CanManageTaxonomy(BasePermission):
         return bool(roles & {ROLE_SEO_MANAGER, ROLE_CONTENT_MANAGER, ROLE_PUBLISHER, ROLE_SUPER_ADMIN})
 
 
+class CanManageSEO(BasePermission):
+    message = 'SEO Manager, Content Manager, Publisher, or Super Admin role required for SEO management.'
+
+    def has_permission(self, request, view):
+        roles = get_user_cms_roles(request.user)
+        return bool(roles & {ROLE_SEO_MANAGER, ROLE_CONTENT_MANAGER, ROLE_PUBLISHER, ROLE_SUPER_ADMIN})
+
+
 class CanManageTasks(BasePermission):
     message = 'Editorial task management requires writer, editor, manager, reviewer, SEO, publisher, or admin role.'
 
