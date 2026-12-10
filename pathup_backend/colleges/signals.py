@@ -6,6 +6,7 @@ from django.dispatch import receiver
 from .cache_version import bump_core_cache_version
 from .models import College, CollegeCourse, StudentReview
 from .search_service import (
+    get_colleges_index_uid,
     acquire_meili_write_swap_lock,
     format_college_for_search,
     get_meilisearch_client,
@@ -41,7 +42,7 @@ def _sync_college_to_meilisearch(college_ids):
                 if docs:
                     with acquire_meili_write_swap_lock(wait_timeout=10.0) as lock_handle:
                         lock_handle.ensure_owned()
-                        index = client.get_index('colleges')
+                        index = client.get_index(get_colleges_index_uid())
                         task = index.add_documents(docs)
                         uid = task.get('taskUid') if isinstance(task, dict) else getattr(task, 'task_uid', None)
                         if uid is not None:
@@ -66,7 +67,7 @@ def _remove_college_from_meilisearch(college_id):
                 client = get_meilisearch_client()
                 with acquire_meili_write_swap_lock(wait_timeout=10.0) as lock_handle:
                     lock_handle.ensure_owned()
-                    index = client.get_index('colleges')
+                    index = client.get_index(get_colleges_index_uid())
                     task = index.delete_document(str(college_id))
                     uid = task.get('taskUid') if isinstance(task, dict) else getattr(task, 'task_uid', None)
                     if uid is not None:

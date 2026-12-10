@@ -19,7 +19,7 @@ from .serializers import (
     CollegeSerializer, CollegeListSerializer, CollegeComparisonSerializer,
     CollegeCorrectionReportSerializer, extract_offering_fee_info
 )
-from .search_service import get_meilisearch_client
+from .search_service import get_colleges_index_uid, get_meilisearch_client
 
 
 def _resolve_course_ids_from_identifier(ident: str) -> list[int]:
@@ -234,7 +234,7 @@ class CollegeSearchAPIView(views.APIView):
 
         client = get_meilisearch_client()
         try:
-            index = client.get_index('colleges')
+            index = client.get_index(get_colleges_index_uid())
             ms_response = index.search(query, search_kwargs)
         except Exception:
             # Fallback to empty if Meili is completely down

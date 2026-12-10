@@ -63,7 +63,8 @@ def schedule_outbox_delivery(outbox_ids: list[int], *, trigger_source: str = 'au
         return 'inline'
 
 
-def _claim_outbox_event(outbox_id: int, *, initiated_by=None, allow_dead_letter: bool = False, lease_seconds: int = OUTBOX_LEASE_SECONDS):
+def _claim_outbox_event(outbox_id: int, *, initiated_by=None, allow_dead_letter: bool = False,
+                        lease_seconds: int = OUTBOX_LEASE_SECONDS, allow_v2: bool = False):
     from cms.models import DeliveryOutboxEvent
 
     now = timezone.now()
@@ -71,7 +72,10 @@ def _claim_outbox_event(outbox_id: int, *, initiated_by=None, allow_dead_letter:
     lease_until = now + timedelta(seconds=max(1, int(lease_seconds)))
 
     with transaction.atomic():
-        ev = DeliveryOutboxEvent.objects.select_for_update(skip_locked=True).filter(pk=outbox_id).first()
+        events = DeliveryOutboxEvent.objects.select_for_update(skip_locked=True).filter(pk=outbox_id)
+        if not allow_v2:
+            events = events.exclude(event_type='core_v2_publication')
+        ev = events.first()
         if not ev:
             return None, 'skipped_locked', now
 
@@ -103,6 +107,7 @@ def _execute_outbox_payload(ev, *, deadline: float, custom_handler=None):
     from colleges.cache_version import bump_core_cache_version
     from colleges.models import College
     from colleges.search_service import (
+        get_colleges_index_uid,
         acquire_meili_write_swap_lock,
         format_college_for_search,
         get_meilisearch_client,
@@ -130,7 +135,7 @@ def _execute_outbox_payload(ev, *, deadline: float, custom_handler=None):
         rem = _remaining_seconds(deadline, 'meili_upsert_lock')
         with acquire_meili_write_swap_lock(wait_timeout=min(10.0, rem)) as lock_handle:
             lock_handle.ensure_owned()
-            index = client.get_index('colleges')
+            index = client.get_index(get_colleges_index_uid())
             if college:
                 task = index.add_documents([format_college_for_search(college)])
             elif college_id:
@@ -150,7 +155,7 @@ def _execute_outbox_payload(ev, *, deadline: float, custom_handler=None):
             rem = _remaining_seconds(deadline, 'meili_delete_lock')
             with acquire_meili_write_swap_lock(wait_timeout=min(10.0, rem)) as lock_handle:
                 lock_handle.ensure_owned()
-                index = client.get_index('colleges')
+                index = client.get_index(get_colleges_index_uid())
                 task = index.delete_document(str(college_id))
                 uid = task.get('taskUid') if isinstance(task, dict) else getattr(task, 'task_uid', None)
                 if uid is not None:
@@ -216,6 +221,7 @@ def deliver_outbox_event_detailed(
         initiated_by=initiated_by,
         allow_dead_letter=allow_dead_letter,
         lease_seconds=lease_seconds,
+        allow_v2=callable(custom_handler),
     )
     if ev is None or claim_result in ('already_succeeded', 'skipped_locked'):
         outcome = 'already_succeeded' if claim_result == 'already_succeeded' else 'skipped_locked'
@@ -352,7 +358,7 @@ def sweep_due_outbox_events(
         lease_expires_at__isnull=True,
     )
     due_ids = list(
-        DeliveryOutboxEvent.objects.filter(due_filter)
+        DeliveryOutboxEvent.objects.filter(due_filter).exclude(event_type='core_v2_publication')
         .order_by('next_retry_at', 'id')
         .values_list('id', flat=True)[:bounded_limit + 1]
     )

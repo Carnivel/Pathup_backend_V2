@@ -17,8 +17,8 @@ class SmartRankingLogicTests(TestCase):
         self.course = Course.objects.create(degree=self.degree, specialization=self.specialization)
         self.uni = University.objects.create(name="Test University")
         
-        self.c1 = College.objects.create(name="College 1", city="Pune", state="Maharashtra", rating=4.5, university=self.uni)
-        self.c2 = College.objects.create(name="College 2", city="Mumbai", state="Maharashtra", rating=3.0, university=self.uni)
+        self.c1 = College.objects.create(name="College 1", city="Pune", state="Maharashtra", rating=4.5, university=self.uni, status="completed")
+        self.c2 = College.objects.create(name="College 2", city="Mumbai", state="Maharashtra", rating=3.0, university=self.uni, status="completed")
 
     @patch('colleges.views.get_redis_connection')
     def test_api_view_increments_redis(self, mock_get_redis):
@@ -67,7 +67,7 @@ class SmartRankingLogicTests(TestCase):
         pipeline.zadd.assert_any_call('rankings:trending:city:pune', {str(self.c1.id): (4.5 * 50) + (100 * 30)})
         self.assertTrue(pipeline.execute.called)
 
-    @patch('colleges.views.get_redis_connection')
+    @patch('django_redis.get_redis_connection')
     def test_trending_api_endpoint(self, mock_get_redis):
         client = Client()
         mock_redis = MagicMock()

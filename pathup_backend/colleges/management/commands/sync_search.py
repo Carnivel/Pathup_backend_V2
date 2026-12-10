@@ -1,7 +1,7 @@
 from django.core.management.base import BaseCommand
 from colleges.models import College
 from colleges.tasks import bulk_update_colleges_in_meilisearch
-from colleges.search_service import get_meilisearch_client, initialize_index
+from colleges.search_service import get_colleges_index_uid, get_meilisearch_client, initialize_index
 
 class Command(BaseCommand):
     help = 'Wipes the current Meilisearch index and forcefully re-syncs all Published colleges.'
@@ -11,12 +11,12 @@ class Command(BaseCommand):
         
         self.stdout.write("Wiping existing Meilisearch index 'colleges'...")
         try:
-            task = client.delete_index('colleges')
+            task = client.delete_index(get_colleges_index_uid())
             client.wait_for_task(task.task_uid)
         except Exception:
             self.stdout.write("No existing index found, skipping wipe.")
 
-        index = initialize_index('colleges')
+        index = initialize_index(get_colleges_index_uid())
         if not index:
             self.stdout.write(self.style.ERROR("Failed to re-initialize Meilisearch 'colleges' index."))
             return

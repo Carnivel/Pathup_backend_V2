@@ -85,7 +85,7 @@ def validate_and_optimize_cms_image_v2(
         verify_img = Image.open(uploaded_file)
         detected_format = verify_img.format
         verify_img.verify()
-    except (UnidentifiedImageError, OSError, ValueError) as exc:
+    except (UnidentifiedImageError, OSError, ValueError, SyntaxError, EOFError) as exc:
         raise ValidationError("Unsupported or corrupted image file.") from exc
 
     if detected_format not in ALLOWED_IMAGE_FORMATS:

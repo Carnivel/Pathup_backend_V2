@@ -31,6 +31,7 @@ from colleges.search_service import (
     MeiliLockTimeoutError,
     acquire_meili_write_swap_lock,
     acquire_rebuild_lock_token,
+    get_colleges_index_uid,
     rebuild_colleges_index,
     reconcile_stale_search_reindex_jobs,
     record_search_mutation,
@@ -333,9 +334,12 @@ class Phase5Milestone1Tests(TransactionTestCase):
         fake_client.is_healthy.return_value = True
         fake_client.create_index.side_effect = lambda uid, opts=None: {'taskUid': 900}
         tasks_status[900] = {'status': 'succeeded'}
-        fake_client.get_index.side_effect = lambda uid: _FakeIndex(uid, live_docs if uid == 'colleges' else temp_docs)
+        index_name = get_colleges_index_uid()
+        stale_index = f'{index_name}_v_stale_old'
+        unrelated_index = 'other_catalog_v_stale'
+        fake_client.get_index.side_effect = lambda uid: _FakeIndex(uid, live_docs if uid == index_name else temp_docs)
         fake_client.get_indexes.side_effect = lambda: {
-            'results': [{'uid': 'colleges'}, {'uid': 'colleges_v_stale_old'}]
+            'results': [{'uid': index_name}, {'uid': stale_index}, {'uid': unrelated_index}]
         }
         fake_client.delete_index.side_effect = lambda uid: deleted_indexes.append(uid)
 
@@ -367,7 +371,7 @@ class Phase5Milestone1Tests(TransactionTestCase):
             col2 = College.objects.create(name='Concurrent Added', city='Pune', state='Maharashtra', status='completed', university=uni)
             record_search_mutation([col2.id], action='upsert')
 
-        job = SearchReindexJob.objects.create(status='queued', trigger_source='studio', index_name='colleges')
+        job = SearchReindexJob.objects.create(status='queued', trigger_source='studio', index_name=index_name)
         with patch('colleges.search_service._get_redis', return_value=fake_redis), \
              patch('colleges.search_service.get_meilisearch_client', return_value=fake_client), \
              patch('colleges.search_service.MEILI_SWAP_LOCK_TTL_SECONDS', 1):
@@ -376,7 +380,8 @@ class Phase5Milestone1Tests(TransactionTestCase):
         self.assertEqual(summary['status'], 'succeeded')
         self.assertIn(col.id, live_docs)
         self.assertTrue(any(d.get('name') == 'Concurrent Added' for d in live_docs.values()))
-        self.assertIn('colleges_v_stale_old', deleted_indexes)
+        self.assertIn(stale_index, deleted_indexes)
+        self.assertNotIn(unrelated_index, deleted_indexes)
 
         # Verify shared write lock blocks a concurrent writer cleanly when held by swap
         with patch('colleges.search_service._get_redis', return_value=fake_redis):
@@ -387,7 +392,7 @@ class Phase5Milestone1Tests(TransactionTestCase):
 
         # Lost swap confirmation preserves BOTH indexes until reconcile_stale_search_reindex_jobs verifies get_task
         deleted_indexes.clear()
-        job_lost = SearchReindexJob.objects.create(status='queued', trigger_source='studio', index_name='colleges')
+        job_lost = SearchReindexJob.objects.create(status='queued', trigger_source='studio', index_name=index_name)
         fake_client.wait_for_task.side_effect = lambda uid, timeout_in_ms=None: (
             (_ for _ in ()).throw(TimeoutError('confirm lost')) if uid == 777 else {'status': 'succeeded'}
         )

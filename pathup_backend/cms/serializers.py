@@ -1,3 +1,4 @@
+from django.conf import settings
 from rest_framework import serializers
 from .blocks import has_schema_v3_features, has_schema_v4_features, is_safe_url
 from .core_adapter import resolve_college_references, resolve_course_references
@@ -29,17 +30,18 @@ from .scoping import get_user_region_scope
 
 
 def _asset_url(asset: EditorialAsset | None, request=None, version_obj: AssetFileVersion | None = None) -> str:
+    use_relative = bool(getattr(settings, 'PATHUP_PRIVATE_PILOT', False))
     if version_obj and getattr(version_obj, 'file', None):
         url = version_obj.file.url
-        return request.build_absolute_uri(url) if request else url
+        return url if (use_relative or not request) else request.build_absolute_uri(url)
     if not asset:
         return ''
     if asset.current_version and getattr(asset.current_version, 'file', None):
         url = asset.current_version.file.url
-        return request.build_absolute_uri(url) if request else url
+        return url if (use_relative or not request) else request.build_absolute_uri(url)
     if asset.file:
         url = asset.file.url
-        return request.build_absolute_uri(url) if request else url
+        return url if (use_relative or not request) else request.build_absolute_uri(url)
     return asset.external_url or ''
 
 
@@ -121,6 +123,12 @@ def _enrich_blocks_for_output(blocks: list, request=None) -> list:
         if related_slugs
         else {}
     )
+    catalog_cards = {}
+    if getattr(settings, 'PATHUP_PHASE3A_COMPATIBILITY', False) and any(
+        isinstance(block, dict) and block.get('catalog_reference') for block in blocks
+    ):
+        from core_v2.article_references import render_cards
+        catalog_cards = render_cards(blocks)
 
     def _resolve_img_entry(entry: dict) -> dict:
         out = dict(entry)
@@ -142,6 +150,12 @@ def _enrich_blocks_for_output(blocks: list, request=None) -> list:
     for blk in blocks:
         item = dict(blk)
         b_type = item.get('type')
+        if item.pop('catalog_reference', None):
+            item.pop('catalog_label', None)
+            if b_type in ('college_card', 'college_embed', 'course_card'):
+                item['course' if b_type == 'course_card' else 'college'] = catalog_cards.get(item.get('id')) or {
+                    'name': 'Verified catalog reference unavailable', 'available': False, 'slug': None,
+                }
         if b_type == 'image':
             item = _resolve_img_entry(item)
         elif b_type == 'image_gallery':

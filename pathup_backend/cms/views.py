@@ -6,7 +6,7 @@ from django.core.cache import cache
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db.models import Count, Q
 from django.utils import timezone
-from django.utils.dateparse import parse_datetime
+from django.utils.dateparse import parse_date, parse_datetime
 from django.utils.text import slugify
 from rest_framework import status, views
 from rest_framework.authentication import SessionAuthentication
@@ -340,11 +340,14 @@ class PublicArticleDetailView(PublicRevisionPresentationMixin, views.APIView):
     throttle_classes = [CMSPublicThrottle]
 
     def get(self, request, slug):
-        ver = get_public_cms_cache_version()
-        cache_key = f"cms:pub:v{ver}:detail:{slug}"
-        cached = cache.get(cache_key)
-        if cached is not None:
-            return Response(cached, status=cached.get('_http_status', 200))
+        catalog_preview = getattr(settings, 'PATHUP_PHASE3A_COMPATIBILITY', False)
+        cache_key = None
+        if not catalog_preview:
+            ver = get_public_cms_cache_version()
+            cache_key = f"cms:pub:v{ver}:detail:{slug}"
+            cached = cache.get(cache_key)
+            if cached is not None:
+                return Response(cached, status=cached.get('_http_status', 200))
 
         article = (
             EditorialArticle.objects.filter(slug=slug, deleted_at__isnull=True)
@@ -375,7 +378,8 @@ class PublicArticleDetailView(PublicRevisionPresentationMixin, views.APIView):
                         'target_slug': redir.article.slug,
                         'status_code': 301,
                     }
-                    cache.set(cache_key, payload, timeout=getattr(settings, 'CACHE_TTL', 3600))
+                    if cache_key:
+                        cache.set(cache_key, payload, timeout=getattr(settings, 'CACHE_TTL', 3600))
                     return Response(payload)
                 if redir.article.status == 'ARCHIVED':
                     return Response(
@@ -406,8 +410,9 @@ class PublicArticleDetailView(PublicRevisionPresentationMixin, views.APIView):
         self.request = request
         self.context = {'request': request}
         payload = self._build_revision_payload(article, article.published_revision, is_preview=False)
-        cache.set(cache_key, payload, timeout=getattr(settings, 'CACHE_TTL', 3600))
-        return Response(payload)
+        if cache_key:
+            cache.set(cache_key, payload, timeout=getattr(settings, 'CACHE_TTL', 3600))
+        return Response(payload, headers={'Cache-Control': 'no-store'} if catalog_preview else None)
 
 
 class PublicCategoryListView(views.APIView):
@@ -672,7 +677,14 @@ class StudioArticleDetailView(StudioBaseAPIView):
             article.brief_notes = str(data['brief_notes'] or '').strip()
             update_fields.append('brief_notes')
         if 'due_date' in data:
-            article.due_date = data['due_date'] or None
+            raw_due = data['due_date']
+            if raw_due in (None, ''):
+                article.due_date = None
+            else:
+                parsed_due = parse_date(str(raw_due).strip())
+                if parsed_due is None:
+                    return Response({'code': 'validation_error', 'message': 'Invalid due_date; expected YYYY-MM-DD.'}, status=400)
+                article.due_date = parsed_due
             update_fields.append('due_date')
         if 'content_type' in data:
             valid = {c[0] for c in EditorialArticle.CONTENT_TYPE_CHOICES}

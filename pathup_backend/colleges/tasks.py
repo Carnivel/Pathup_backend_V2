@@ -1,8 +1,10 @@
 import time
 from celery import shared_task
 from celery.exceptions import Retry
+from django.conf import settings
 from .models import College
 from .search_service import (
+    get_colleges_index_uid,
     acquire_meili_write_swap_lock,
     format_college_for_search,
     get_meilisearch_client,
@@ -10,7 +12,7 @@ from .search_service import (
     release_rebuild_lock_token,
 )
 
-@shared_task(bind=True, queue='search_indexing', autoretry_for=(Exception,), retry_kwargs={'max_retries': 5, 'countdown': 2})
+@shared_task(bind=True, queue=getattr(settings, 'PATHUP_SEARCH_QUEUE', 'search_indexing'), autoretry_for=(Exception,), retry_kwargs={'max_retries': 5, 'countdown': 2})
 def bulk_update_colleges_in_meilisearch(self, college_ids_list):
     """
     Asynchronously bulk push a list of college IDs to Meilisearch under the shared write/swap lock.
@@ -30,7 +32,7 @@ def bulk_update_colleges_in_meilisearch(self, college_ids_list):
     try:
         with acquire_meili_write_swap_lock(wait_timeout=10.0) as lock_handle:
             lock_handle.ensure_owned()
-            index = client.get_index('colleges')
+            index = client.get_index(get_colleges_index_uid())
             task = index.add_documents(documents)
             uid = task.get('taskUid') if isinstance(task, dict) else getattr(task, 'task_uid', None)
             if uid is not None:
@@ -40,7 +42,7 @@ def bulk_update_colleges_in_meilisearch(self, college_ids_list):
         raise self.retry(exc=exc, countdown=2 ** self.request.retries)
 
 
-@shared_task(bind=True, queue='search_indexing', autoretry_for=(Exception,), retry_kwargs={'max_retries': 5, 'countdown': 2})
+@shared_task(bind=True, queue=getattr(settings, 'PATHUP_SEARCH_QUEUE', 'search_indexing'), autoretry_for=(Exception,), retry_kwargs={'max_retries': 5, 'countdown': 2})
 def remove_college_from_meilisearch(self, college_id):
     """
     Removes a college from the index under the shared write/swap lock when unpublished/deleted.
@@ -49,7 +51,7 @@ def remove_college_from_meilisearch(self, college_id):
     try:
         with acquire_meili_write_swap_lock(wait_timeout=10.0) as lock_handle:
             lock_handle.ensure_owned()
-            index = client.get_index('colleges')
+            index = client.get_index(get_colleges_index_uid())
             task = index.delete_document(str(college_id))
             uid = task.get('taskUid') if isinstance(task, dict) else getattr(task, 'task_uid', None)
             if uid is not None:
@@ -58,7 +60,7 @@ def remove_college_from_meilisearch(self, college_id):
         raise self.retry(exc=exc, countdown=2 ** self.request.retries)
 
 
-@shared_task(bind=True, queue='search_indexing', soft_time_limit=1500, time_limit=1800)
+@shared_task(bind=True, queue=getattr(settings, 'PATHUP_SEARCH_QUEUE', 'search_indexing'), soft_time_limit=1500, time_limit=1800)
 def run_meilisearch_reindex_job(self, job_id: int, lock_token: str = ''):
     """Background temporary-index build + atomic swap job for Studio / CLI."""
     try:
@@ -73,7 +75,7 @@ from django_redis import get_redis_connection
 from django.db.models import Count
 from django.utils import timezone
 
-@shared_task(queue='search_indexing')
+@shared_task(queue=getattr(settings, 'PATHUP_SEARCH_QUEUE', 'search_indexing'))
 def calculate_trending_scores():
     """
     Nightly/6-hourly task to calculate trending scores.
@@ -198,7 +200,7 @@ import json
 from django.db.models import Avg, Count
 from collections import Counter
 
-@shared_task(queue='search_indexing')
+@shared_task(queue=getattr(settings, 'PATHUP_SEARCH_QUEUE', 'search_indexing'))
 def precompute_seo_aggregates():
     """
     Nightly/6-hourly task to precompute expensive SEO aggregates (cities, states, courses).

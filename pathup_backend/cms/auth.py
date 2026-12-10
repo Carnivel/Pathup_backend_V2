@@ -266,7 +266,7 @@ def rotate_cms_session_tokens(user, *, old_refresh_payload: dict, request=None) 
     }
 
 
-def decode_cms_token(raw_token: str, *, expected_types: tuple[str, ...] = ('access',)) -> dict:
+def decode_cms_token(raw_token: str, *, expected_types: tuple[str, ...] = ('access',), record_activity=True) -> dict:
     try:
         payload = jwt.decode(
             raw_token,
@@ -317,7 +317,7 @@ def decode_cms_token(raw_token: str, *, expected_types: tuple[str, ...] = ('acce
 
     # Update activity timestamps conservatively (max once every 60s)
     now = timezone.now()
-    if (now - session.last_seen_at).total_seconds() >= 60:
+    if record_activity and (now - session.last_seen_at).total_seconds() >= 60:
         UserSessionRecord.objects.filter(pk=session.pk).update(last_seen_at=now)
         if sec:
             UserSecurityProfile.objects.filter(pk=sec.pk).update(last_active_at=now)
@@ -430,6 +430,7 @@ class CMSJWTAuthentication(BaseAuthentication):
     keyword = 'Bearer'
     allow_preauth = False
     expected_types = ('access',)
+    record_activity = True
 
     def authenticate(self, request):
         auth_header = request.META.get('HTTP_AUTHORIZATION', '')
@@ -442,7 +443,7 @@ class CMSJWTAuthentication(BaseAuthentication):
         if not token:
             raise AuthenticationFailed('Empty Bearer token.')
 
-        payload = decode_cms_token(token, expected_types=self.expected_types)
+        payload = decode_cms_token(token, expected_types=self.expected_types, record_activity=self.record_activity)
         user = resolve_cms_user_from_payload(payload, allow_preauth=self.allow_preauth)
         return (user, payload)
 

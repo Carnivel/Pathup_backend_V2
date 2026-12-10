@@ -7,7 +7,7 @@ from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError as DjangoValidationError
-from django.db import connection, transaction
+from django.db import OperationalError, connection, transaction
 from django.db.models import Count, Q
 from django.http import StreamingHttpResponse
 from django.utils import timezone
@@ -461,6 +461,17 @@ class StudioSecuritySessionRevokeView(Phase1StudioBaseView):
 # ─── Scoped Real-Data Dashboard & Global Search ──────────────────────────────
 
 
+def _is_mysql_access_denied(exc: OperationalError) -> bool:
+    return bool(getattr(exc, 'args', None) and exc.args[0] in (1142, 1143))
+
+
+def _runtime_governance_isolated() -> bool:
+    return bool(
+        getattr(settings, 'PATHUP_PRIVATE_PILOT', False)
+        or getattr(settings, 'PATHUP_PHASE3A_WEB_ROLE', None) == 'runtime'
+    )
+
+
 def _compute_real_system_health(user) -> list[dict]:
     alerts = []
     # MySQL check
@@ -500,21 +511,34 @@ def _compute_real_system_health(user) -> list[dict]:
             'message': 'Search node unreachable or not running locally.',
         })
 
-    # Outbox Dead-Letter / Failed Queue check
-    dlq_count = DeliveryOutboxEvent.objects.filter(status=DeliveryOutboxEvent.STATUS_DEAD_LETTER).count()
-    failed_outbox_count = DeliveryOutboxEvent.objects.filter(status=DeliveryOutboxEvent.STATUS_FAILED).count()
-    if dlq_count > 0:
-        alerts.append({
-            'service': 'Delivery Outbox',
-            'status': 'critical',
-            'message': f"{dlq_count} outbox delivery event(s) reached DEAD_LETTER; inspect /studio/verification.",
-        })
-    elif failed_outbox_count > 0:
-        alerts.append({
-            'service': 'Delivery Outbox',
-            'status': 'warning',
-            'message': f"{failed_outbox_count} outbox event(s) queued for automatic retry.",
-        })
+    # Outbox Dead-Letter / Failed Queue check (explicitly unavailable in isolated ordinary runtime)
+    outbox_available = not _runtime_governance_isolated()
+    dlq_count = None
+    failed_outbox_count = None
+    if outbox_available:
+        try:
+            dlq_count = DeliveryOutboxEvent.objects.filter(status=DeliveryOutboxEvent.STATUS_DEAD_LETTER).count()
+            failed_outbox_count = DeliveryOutboxEvent.objects.filter(status=DeliveryOutboxEvent.STATUS_FAILED).count()
+        except OperationalError as exc:
+            if not _is_mysql_access_denied(exc):
+                raise
+            outbox_available = False
+            dlq_count = None
+            failed_outbox_count = None
+
+    if outbox_available:
+        if dlq_count > 0:
+            alerts.append({
+                'service': 'Delivery Outbox',
+                'status': 'critical',
+                'message': f"{dlq_count} outbox delivery event(s) reached DEAD_LETTER; inspect /studio/verification.",
+            })
+        elif failed_outbox_count > 0:
+            alerts.append({
+                'service': 'Delivery Outbox',
+                'status': 'warning',
+                'message': f"{failed_outbox_count} outbox event(s) queued for automatic retry.",
+            })
 
     # MFA reminder for active user
     sec = ensure_security_profile(user)
@@ -531,6 +555,8 @@ def _compute_real_system_health(user) -> list[dict]:
             'redis': 'connected' if redis_ok else 'degraded',
             'meilisearch': 'connected' if meili_ok else 'offline',
             'outbox_dead_letter': dlq_count,
+            'outbox_available': outbox_available,
+            'outbox_status': 'connected' if outbox_available else 'isolated_unavailable',
         },
         'alerts': alerts,
     }
@@ -579,15 +605,28 @@ class StudioDashboardV2View(Phase1StudioBaseView):
             .distinct()
             .order_by('-updated_at')[:10]
         )
-        proposals_qs = scope_college_queryset(
-            DataProposal.objects.select_related('target_college', 'submitted_by', 'created_by')
-            .filter(status__in=(DataProposal.STATUS_IN_REVIEW, DataProposal.STATUS_APPROVED, DataProposal.STATUS_CONFLICT)),
-            request.user,
-            state_field='target_state',
-        )
-        if region_filter:
-            proposals_qs = proposals_qs.filter(target_state__iexact=region_filter)
-        pending_proposals = list(proposals_qs.order_by('-updated_at')[:10])
+        proposals_available = not _runtime_governance_isolated()
+        pending_proposals = []
+        pending_proposals_count = None
+        if proposals_available:
+            try:
+                proposals_qs = scope_college_queryset(
+                    DataProposal.objects.select_related('target_college', 'submitted_by', 'created_by')
+                    .filter(status__in=(DataProposal.STATUS_IN_REVIEW, DataProposal.STATUS_APPROVED, DataProposal.STATUS_CONFLICT)),
+                    request.user,
+                    state_field='target_state',
+                )
+                if region_filter:
+                    proposals_qs = proposals_qs.filter(target_state__iexact=region_filter)
+                pending_proposals_count = proposals_qs.count()
+                pending_proposals = list(proposals_qs.order_by('-updated_at')[:10])
+            except OperationalError as exc:
+                if not _is_mysql_access_denied(exc):
+                    raise
+                proposals_available = False
+                pending_proposals = []
+                pending_proposals_count = None
+
         corrections_qs = scope_college_queryset(
             CollegeCorrectionReport.objects.select_related('college').filter(status='pending'),
             request.user,
@@ -597,7 +636,7 @@ class StudioDashboardV2View(Phase1StudioBaseView):
             corrections_qs = corrections_qs.filter(college__state__iexact=region_filter)
         pending_corrections = list(corrections_qs.order_by('-created_at')[:10])
         pending_claims_count = ClaimEvidence.objects.filter(status='pending').count()
-        pending_reviews_count = len(in_review_articles) + proposals_qs.count() + corrections_qs.count()
+        pending_reviews_count = len(in_review_articles) + (pending_proposals_count or 0) + corrections_qs.count()
 
         # Real College profile field completeness on scoped colleges (Phase 1 real baseline)
         if total_colleges > 0:
@@ -734,7 +773,8 @@ class StudioDashboardV2View(Phase1StudioBaseView):
                 'published_articles': published_articles_count,
                 'published_articles_in_period': published_in_period,
                 'pending_reviews': pending_reviews_count,
-                'pending_proposals': proposals_qs.count(),
+                'pending_proposals': pending_proposals_count,
+                'proposals_available': proposals_available,
                 'pending_claims': pending_claims_count,
                 'pending_corrections': corrections_qs.count(),
             },

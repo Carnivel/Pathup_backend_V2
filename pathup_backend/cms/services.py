@@ -11,6 +11,7 @@ from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.db.models import Max
 from django.utils import timezone
+from django.utils.dateparse import parse_date
 from django.utils.text import slugify
 
 from django.contrib.auth import get_user_model
@@ -240,18 +241,58 @@ def _schedule_post_commit_delivery(slugs: list[str], action: str, *, webhook_out
 
     def _dispatch():
         bump_public_cms_cache_version()
-        schedule_outbox_delivery(all_outbox_ids)
+        delivery_mode = schedule_outbox_delivery(all_outbox_ids)
+        if getattr(settings, 'PATHUP_PRIVATE_PILOT', False):
+            revalidate_url = (getattr(settings, 'CMS_NEXT_REVALIDATE_URL', '') or '').strip()
+            secret = (getattr(settings, 'CMS_REVALIDATE_SECRET', '') or '').strip()
+            if revalidate_url and secret and (paths or unique_slugs):
+                import requests
+                try:
+                    requests.post(
+                        revalidate_url,
+                        json={'paths': paths, 'slugs': unique_slugs},
+                        headers={'X-CMS-Revalidate-Secret': secret},
+                        timeout=2.0,
+                    )
+                except Exception as exc:
+                    logger.warning("Private pilot Next.js revalidation failed (%s): %s", delivery_mode, exc)
 
     transaction.on_commit(_dispatch)
+
+
+ROLE_LABEL_PRIORITY = (
+    'super_admin',
+    'publisher',
+    'content_manager',
+    'data_reviewer',
+    'seo_manager',
+    'data_editor',
+    'content_writer',
+    'analyst',
+)
+
+
+def format_actor_role_label(roles, *, is_superuser: bool = False, max_len: int = 64) -> str:
+    """Format a bounded <=64 char role label for EditorialAuditLog.actor_role under strict SQL."""
+    if is_superuser:
+        return 'superuser'
+    ordered = sorted(str(r).strip() for r in (roles or ()) if str(r).strip())
+    if not ordered:
+        return 'staff'
+    joined = ','.join(ordered)
+    if len(joined) <= max_len:
+        return joined
+    priority_rank = {name: idx for idx, name in enumerate(ROLE_LABEL_PRIORITY)}
+    primary = min(ordered, key=lambda r: (priority_rank.get(r, len(ROLE_LABEL_PRIORITY)), r))
+    suffix = f" (+{len(ordered) - 1})"
+    return f"{primary[:max(1, max_len - len(suffix))]}{suffix}"
 
 
 def _primary_role_label(user) -> str:
     if not user:
         return 'system'
     roles = sorted(get_user_cms_roles(user))
-    if user.is_superuser:
-        return 'superuser'
-    return ','.join(roles) or 'staff'
+    return format_actor_role_label(roles, is_superuser=bool(getattr(user, 'is_superuser', False)))
 
 
 def record_audit_log(
@@ -264,15 +305,21 @@ def record_audit_log(
     metadata: dict | None = None,
     actor_role: str = '',
 ):
+    roles = sorted(get_user_cms_roles(actor)) if actor else []
+    resolved_role = (actor_role or _primary_role_label(actor)).strip()
+    meta_payload = dict(metadata or {})
+    if len(resolved_role) > 64 or (roles and ',' in ','.join(roles) and len(','.join(roles)) > 64):
+        meta_payload.setdefault('actor_roles', roles)
+        resolved_role = format_actor_role_label(roles, is_superuser=bool(getattr(actor, 'is_superuser', False))) if roles else resolved_role[:64]
     return EditorialAuditLog.objects.create(
         article=article,
         revision=revision,
         actor=actor if (actor and getattr(actor, 'pk', None)) else None,
         actor_username=getattr(actor, 'username', 'system') if actor else 'system',
-        actor_role=actor_role or _primary_role_label(actor),
-        action=action,
+        actor_role=resolved_role[:64],
+        action=action[:64],
         reason=(reason or '').strip(),
-        metadata=metadata or {},
+        metadata=meta_payload,
     )
 
 
@@ -353,6 +400,31 @@ def _ensure_reviewer_separation(revision: ArticleRevision, reviewer, override_re
     return False
 
 
+def _parse_optional_pos_int(raw_val, field_label: str) -> int | None:
+    if raw_val is None or raw_val == '':
+        return None
+    if isinstance(raw_val, bool):
+        raise CMSValidationError(f"Invalid {field_label}.")
+    try:
+        parsed = int(raw_val)
+    except (TypeError, ValueError) as exc:
+        raise CMSValidationError(f"Invalid {field_label}.") from exc
+    if parsed <= 0:
+        raise CMSValidationError(f"Invalid {field_label}.")
+    return parsed
+
+
+def _parse_optional_date(raw_val, field_label: str = 'due_date'):
+    if raw_val is None or raw_val == '':
+        return None
+    if hasattr(raw_val, 'year') and hasattr(raw_val, 'month') and hasattr(raw_val, 'day'):
+        return raw_val
+    parsed = parse_date(str(raw_val).strip())
+    if parsed is None:
+        raise CMSValidationError(f"Invalid {field_label}; expected YYYY-MM-DD.")
+    return parsed
+
+
 def _apply_revision_fields(revision: ArticleRevision, data: dict, *, strict: bool = False):
     if 'proposed_slug' in data and data['proposed_slug'] is not None:
         revision.proposed_slug = _validate_slug_available(data['proposed_slug'], article=revision.article)
@@ -366,8 +438,8 @@ def _apply_revision_fields(revision: ArticleRevision, data: dict, *, strict: boo
     if 'reading_time' in data and data['reading_time'] is not None:
         revision.reading_time = (str(data['reading_time']).strip() or '5 min read')[:40]
     if 'category_id' in data:
-        cat_id = data['category_id']
-        if cat_id is None or cat_id == '':
+        cat_id = _parse_optional_pos_int(data['category_id'], 'category_id')
+        if cat_id is None:
             revision.category = None
         else:
             cat = ContentCategory.objects.filter(pk=cat_id).first()
@@ -375,8 +447,8 @@ def _apply_revision_fields(revision: ArticleRevision, data: dict, *, strict: boo
                 raise CMSValidationError("Selected category does not exist.")
             revision.category = cat
     if 'author_profile_id' in data:
-        ap_id = data['author_profile_id']
-        if ap_id is None or ap_id == '':
+        ap_id = _parse_optional_pos_int(data['author_profile_id'], 'author_profile_id')
+        if ap_id is None:
             revision.author_profile = None
         else:
             ap = EditorialAuthorProfile.objects.filter(pk=ap_id).first()
@@ -384,8 +456,8 @@ def _apply_revision_fields(revision: ArticleRevision, data: dict, *, strict: boo
                 raise CMSValidationError("Selected author profile does not exist.")
             revision.author_profile = ap
     if 'featured_asset_id' in data:
-        asset_id = data['featured_asset_id']
-        if asset_id is None or asset_id == '':
+        asset_id = _parse_optional_pos_int(data['featured_asset_id'], 'featured_asset_id')
+        if asset_id is None:
             revision.featured_asset = None
             revision.featured_asset_version = None
         else:
@@ -476,8 +548,8 @@ def _apply_revision_fields(revision: ArticleRevision, data: dict, *, strict: boo
     if 'og_description' in data and data['og_description'] is not None:
         revision.og_description = str(data['og_description']).strip()[:320]
     if 'og_image_asset_id' in data:
-        og_asset_id = data['og_image_asset_id']
-        if og_asset_id is None or og_asset_id == '':
+        og_asset_id = _parse_optional_pos_int(data['og_image_asset_id'], 'og_image_asset_id')
+        if og_asset_id is None:
             revision.og_image_asset = None
         else:
             og_asset = EditorialAsset.objects.filter(pk=og_asset_id).first()
@@ -492,19 +564,30 @@ def _apply_revision_fields(revision: ArticleRevision, data: dict, *, strict: boo
 
 def _sync_revision_m2m(revision: ArticleRevision, data: dict):
     if 'tag_ids' in data and data['tag_ids'] is not None:
-        tags = list(ContentTag.objects.filter(id__in=data['tag_ids']))
+        if not isinstance(data['tag_ids'], list):
+            raise CMSValidationError("tag_ids must be an array.")
+        tag_ids = [v for v in (_parse_optional_pos_int(x, 'tag_ids') for x in data['tag_ids']) if v]
+        tags = list(ContentTag.objects.filter(id__in=tag_ids))
         canonical_tags = [t.resolve_canonical() for t in tags]
         revision.tags.set(canonical_tags)
     if 'related_college_ids' in data and data['related_college_ids'] is not None:
-        colleges = list(College.objects.filter(id__in=data['related_college_ids']))
+        if not isinstance(data['related_college_ids'], list):
+            raise CMSValidationError("related_college_ids must be an array.")
+        cids = [v for v in (_parse_optional_pos_int(x, 'related_college_ids') for x in data['related_college_ids']) if v]
+        colleges = list(College.objects.filter(id__in=cids))
         revision.related_colleges.set(colleges)
     if 'related_course_ids' in data and data['related_course_ids'] is not None:
-        courses = list(Course.objects.filter(id__in=data['related_course_ids']))
+        if not isinstance(data['related_course_ids'], list):
+            raise CMSValidationError("related_course_ids must be an array.")
+        course_ids = [v for v in (_parse_optional_pos_int(x, 'related_course_ids') for x in data['related_course_ids']) if v]
+        courses = list(Course.objects.filter(id__in=course_ids))
         revision.related_courses.set(courses)
 
 
 @transaction.atomic
 def create_article(*, actor, data: dict) -> EditorialArticle:
+    if not isinstance(data, dict):
+        raise CMSValidationError("Request payload must be a JSON object.")
     title = (data.get('title') or '').strip()
     if not title:
         raise CMSValidationError("Article title is required.")
@@ -518,10 +601,13 @@ def create_article(*, actor, data: dict) -> EditorialArticle:
         raise CMSValidationError(f"Invalid content_type '{content_type}'.")
 
     cat = None
-    if data.get('category_id'):
-        cat = ContentCategory.objects.filter(pk=data['category_id']).first()
+    cat_id = _parse_optional_pos_int(data.get('category_id'), 'category_id')
+    if cat_id is not None:
+        cat = ContentCategory.objects.filter(pk=cat_id).first()
         if not cat:
             raise CMSValidationError("Selected category does not exist.")
+
+    due_date = _parse_optional_date(data.get('due_date'), 'due_date')
 
     article = EditorialArticle.objects.create(
         slug=clean_slug,
@@ -534,7 +620,7 @@ def create_article(*, actor, data: dict) -> EditorialArticle:
         is_popular=bool(data.get('is_popular', False)),
         noindex=bool(data.get('noindex', False)),
         brief_notes=(data.get('brief_notes') or '').strip(),
-        due_date=data.get('due_date') or None,
+        due_date=due_date,
     )
 
     revision = ArticleRevision(

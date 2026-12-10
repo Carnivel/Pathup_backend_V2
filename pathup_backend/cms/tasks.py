@@ -10,7 +10,7 @@ from .services import publish_article_revision
 logger = logging.getLogger(__name__)
 
 
-@shared_task(queue='default')
+@shared_task(queue=getattr(settings, 'CELERY_TASK_DEFAULT_QUEUE', 'default'))
 def publish_scheduled_articles():
     """
     Periodic Celery Beat task promoting SCHEDULED CMS articles whose
@@ -42,7 +42,7 @@ def publish_scheduled_articles():
     return f"Published {published_count} scheduled CMS article(s)."
 
 
-@shared_task(bind=True, queue='default', autoretry_for=(Exception,), retry_kwargs={'max_retries': 3, 'countdown': 5})
+@shared_task(bind=True, queue=getattr(settings, 'CELERY_TASK_DEFAULT_QUEUE', 'default'), autoretry_for=(Exception,), retry_kwargs={'max_retries': 3, 'countdown': 5})
 def trigger_next_revalidation(self, slugs: list[str], action: str):
     """
     Notify Next.js on-demand revalidation webhook after CMS publish, rollback, or archive.
@@ -62,7 +62,7 @@ def trigger_next_revalidation(self, slugs: list[str], action: str):
     return f"Revalidated {len(slugs)} slug(s) via Next.js webhook ({resp.status_code})."
 
 
-@shared_task(queue='default')
+@shared_task(queue=getattr(settings, 'CELERY_TASK_DEFAULT_QUEUE', 'default'))
 def process_delivery_outbox_batch(outbox_ids: list[int], trigger_source: str = 'auto', initiated_by_id: int | None = None):
     """Deliver bounded transactional DeliveryOutboxEvent IDs inside the batch wall-clock budget."""
     import time
@@ -100,7 +100,7 @@ def process_delivery_outbox_batch(outbox_ids: list[int], trigger_source: str = '
     return f"Processed {len(outbox_ids)} outbox event(s); succeeded={ok}."
 
 
-@shared_task(queue='default')
+@shared_task(queue=getattr(settings, 'CELERY_TASK_DEFAULT_QUEUE', 'default'))
 def sweep_delivery_outbox(limit: int = 25):
     """Periodic Celery Beat recovery sweeper retrying due PENDING/FAILED and expired PROCESSING rows."""
     from .outbox import sweep_due_outbox_events
@@ -112,7 +112,7 @@ def sweep_delivery_outbox(limit: int = 25):
     )
 
 
-@shared_task(queue='default')
+@shared_task(queue=getattr(settings, 'CELERY_TASK_DEFAULT_QUEUE', 'default'))
 def purge_unreferenced_asset_files(grace_days: int = 30):
     """
     Delete replaced/inactive AssetFileVersion disk files ONLY when older than `grace_days`
@@ -161,7 +161,7 @@ def purge_unreferenced_asset_files(grace_days: int = 30):
     return f"Purged {purged} unreferenced replaced AssetFileVersion record(s)."
 
 
-@shared_task(queue='default')
+@shared_task(queue=getattr(settings, 'CELERY_TASK_DEFAULT_QUEUE', 'default'))
 def scan_article_links_task(revision_id: int):
     """SSRF-safe Celery scanner inspecting http(s) URLs inside an ArticleRevision's body_blocks."""
     from .blocks import extract_links_from_blocks

@@ -11,7 +11,9 @@ from rest_framework.test import APIClient
 from colleges.models import College, CollegeCourse, Course, Degree, Specialization, Stream
 from cms.mfa import _totp_at, encrypt_totp_secret, generate_totp_secret
 from cms.models import (
+    ArticleRevision,
     CMSNotification,
+    EditorialArticle,
     EditorialAuditLog,
     LoginAuditEvent,
     UserEditorialScope,
@@ -329,3 +331,176 @@ class Phase1SecurityRBACAndGovernanceTests(TestCase):
         body_text = b''.join(csv_res.streaming_content).decode('utf-8')
         self.assertIn("'=CMD", body_text)
         self.assertIn("'+SUM(1,2)", body_text)
+
+
+class V2CMSBugRegressionTests(TestCase):
+    """Regression coverage for V2 BUG-002 (dashboard isolation), BUG-003 (multi-role audit), and log redaction."""
+
+    def setUp(self):
+        ensure_cms_groups()
+        User = get_user_model()
+        self.multi_user = User.objects.create_user(
+            username='v2_multirole_staff',
+            email='multi@pathup.in',
+            password='StrongPassword#2026!',
+            is_staff=True,
+            is_superuser=False,
+        )
+        grps = ensure_cms_groups()
+        self.multi_user.groups.set(list(grps.values()))
+        UserEditorialScope.objects.create(user=self.multi_user, all_states=True)
+        UserSecurityProfile.objects.create(user=self.multi_user, mfa_enabled=True)
+
+        self.reviewer = User.objects.create_user(
+            username='v2_independent_reviewer',
+            email='reviewer@pathup.in',
+            password='StrongPassword#2026!',
+            is_staff=True,
+            is_superuser=False,
+        )
+        self.reviewer.groups.add(grps[ROLE_DATA_REVIEWER], grps[ROLE_PUBLISHER])
+        UserSecurityProfile.objects.create(user=self.reviewer, mfa_enabled=True)
+
+    @override_settings(PATHUP_PRIVATE_PILOT=True)
+    def test_dashboard_returns_explicit_unavailable_state_when_governance_isolated(self):
+        client = APIClient()
+        client.force_authenticate(user=self.multi_user)
+        res = client.get('/api/cms/studio/dashboard/?days=30')
+        self.assertEqual(res.status_code, 200)
+        data = res.json()
+        self.assertIsNone(data['kpis']['pending_proposals'])
+        self.assertFalse(data['kpis']['proposals_available'])
+        self.assertIsNone(data['system_health']['services']['outbox_dead_letter'])
+        self.assertFalse(data['system_health']['services']['outbox_available'])
+        self.assertEqual(data['system_health']['services']['outbox_status'], 'isolated_unavailable')
+
+    def test_dashboard_handles_mysql_1142_select_denied_without_fake_zero(self):
+        from django.db import OperationalError
+
+        client = APIClient()
+        client.force_authenticate(user=self.multi_user)
+        with patch('cms.views_phase1.DataProposal.objects.select_related', side_effect=OperationalError(1142, 'SELECT denied')), \
+                patch('cms.views_phase1.DeliveryOutboxEvent.objects.filter', side_effect=OperationalError(1142, 'SELECT denied')):
+            res = client.get('/api/cms/studio/dashboard/?days=30')
+        self.assertEqual(res.status_code, 200)
+        data = res.json()
+        self.assertIsNone(data['kpis']['pending_proposals'])
+        self.assertFalse(data['kpis']['proposals_available'])
+        self.assertIsNone(data['system_health']['services']['outbox_dead_letter'])
+        self.assertFalse(data['system_health']['services']['outbox_available'])
+
+    def test_multirole_non_superuser_article_lifecycle_and_atomic_rollback(self):
+        client = APIClient()
+        client.force_authenticate(user=self.multi_user)
+
+        # Create succeeds without DataError on EditorialAuditLog.actor_role (<= 64 chars)
+        res = client.post(
+            '/api/cms/studio/articles/',
+            {
+                'title': 'Multi Role V2 Article',
+                'slug': 'multi-role-v2-article',
+                'proposed_slug': 'multi-role-v2-article',
+                'description': 'Verified summary for V2 CMS test.',
+                'body_blocks': [{'id': 'b1', 'type': 'paragraph', 'text': 'Initial body content.'}],
+                'content_type': 'guide',
+                'block_schema_version': 3,
+            },
+            format='json',
+        )
+        self.assertEqual(res.status_code, 201, res.content)
+        art_id = res.json()['id']
+        rev_id = res.json()['working_revision']['id']
+        log = EditorialAuditLog.objects.filter(article_id=art_id, action='create_article').first()
+        self.assertIsNotNone(log)
+        self.assertLessEqual(len(log.actor_role), 64)
+        self.assertIn('actor_roles', log.metadata)
+        self.assertEqual(len(log.metadata['actor_roles']), 8)
+
+        # Duplicate slug returns 409 cleanly and leaves no partial article/revision/audit row
+        before_art = EditorialArticle.objects.count()
+        before_rev = ArticleRevision.objects.count()
+        before_log = EditorialAuditLog.objects.count()
+        dup = client.post(
+            '/api/cms/studio/articles/',
+            {'title': 'Dup', 'slug': 'multi-role-v2-article', 'proposed_slug': 'multi-role-v2-article'},
+            format='json',
+        )
+        self.assertEqual(dup.status_code, 409)
+        self.assertEqual(EditorialArticle.objects.count(), before_art)
+        self.assertEqual(ArticleRevision.objects.count(), before_rev)
+        self.assertEqual(EditorialAuditLog.objects.count(), before_log)
+
+        # Invalid category_id / due_date / highlight_col return 400 (not 500) with atomic rollback
+        bad_cat = client.post(
+            '/api/cms/studio/articles/',
+            {'title': 'Bad Cat', 'slug': 'bad-cat-1', 'category_id': 'not-an-int'},
+            format='json',
+        )
+        self.assertEqual(bad_cat.status_code, 400)
+        self.assertEqual(EditorialArticle.objects.filter(slug='bad-cat-1').count(), 0)
+
+        bad_date = client.post(
+            '/api/cms/studio/articles/',
+            {'title': 'Bad Date', 'slug': 'bad-date-1', 'due_date': 'not-a-date'},
+            format='json',
+        )
+        self.assertEqual(bad_date.status_code, 400)
+        self.assertEqual(EditorialArticle.objects.filter(slug='bad-date-1').count(), 0)
+
+        bad_blk = client.post(
+            '/api/cms/studio/articles/',
+            {
+                'title': 'Bad Block',
+                'slug': 'bad-blk-1',
+                'body_blocks': [{'id': 't1', 'type': 'comparison_table', 'headers': ['A'], 'rows': [['1']], 'highlight_col': 'bad'}],
+            },
+            format='json',
+        )
+        self.assertEqual(bad_blk.status_code, 400)
+        self.assertEqual(EditorialArticle.objects.filter(slug='bad-blk-1').count(), 0)
+
+        # Submit -> independent approve -> independent publish -> public visible -> unpublish -> gone
+        sub = client.post(f'/api/cms/studio/articles/{art_id}/revisions/{rev_id}/submit/', {}, format='json')
+        self.assertEqual(sub.status_code, 200)
+
+        rev_client = APIClient()
+        rev_client.force_authenticate(user=self.reviewer)
+        app = rev_client.post(f'/api/cms/studio/articles/{art_id}/revisions/{rev_id}/approve/', {'note': 'Verified'}, format='json')
+        self.assertEqual(app.status_code, 200)
+        with self.captureOnCommitCallbacks(execute=True):
+            pub = rev_client.post(
+                f'/api/cms/studio/articles/{art_id}/publish/',
+                {'revision_id': rev_id, 'expected_published_revision_id': None},
+                format='json',
+            )
+        self.assertEqual(pub.status_code, 200)
+
+        anon = APIClient()
+        pub_get = anon.get('/api/cms/public/articles/multi-role-v2-article/')
+        self.assertEqual(pub_get.status_code, 200)
+
+        with self.captureOnCommitCallbacks(execute=True):
+            arch = rev_client.post(f'/api/cms/studio/articles/{art_id}/archive/', {'reason': 'Retired'}, format='json')
+        self.assertEqual(arch.status_code, 200)
+        gone_get = anon.get('/api/cms/public/articles/multi-role-v2-article/')
+        self.assertEqual(gone_get.status_code, 410)
+
+    def test_v2_log_redaction_filter_scrubs_secrets(self):
+        import logging
+        from pathup_backend.settings_v2 import SensitiveInfoRedactingFilter
+
+        filt = SensitiveInfoRedactingFilter()
+        rec = logging.LogRecord(
+            name='django.request',
+            level=logging.ERROR,
+            pathname=__file__,
+            lineno=1,
+            msg='Auth failed Bearer eyJhbGciOiJIUzI1NiJ9.abc.def password=MySecretValue123 x-pathup-pilot-bridge=BridgeSecret999',
+            args=(),
+            exc_info=None,
+        )
+        self.assertTrue(filt.filter(rec))
+        self.assertNotIn('eyJhbGciOiJIUzI1NiJ9', rec.msg)
+        self.assertNotIn('MySecretValue123', rec.msg)
+        self.assertNotIn('BridgeSecret999', rec.msg)
+        self.assertIn('[REDACTED]', rec.msg)

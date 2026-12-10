@@ -20,8 +20,9 @@ from dotenv import load_dotenv
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
 
-# Load environment variables from the backend .env file regardless of CWD
-load_dotenv(BASE_DIR / '.env')
+# The opt-in V2 profile supplies its environment independently.
+if os.environ.get('DJANGO_SETTINGS_MODULE') != 'pathup_backend.settings_v2':
+    load_dotenv(BASE_DIR / '.env')
 
 
 # Quick-start development settings - unsuitable for production
@@ -249,7 +250,7 @@ CMS_ENFORCE_PRIVILEGED_MFA = os.environ.get('CMS_ENFORCE_PRIVILEGED_MFA', 'True'
 CMS_MFA_ISSUER = os.environ.get('CMS_MFA_ISSUER', 'PathUp CMS Studio')
 
 # Sentry Monitoring
-if os.environ.get("SENTRY_DSN"):
+if os.environ.get('DJANGO_SETTINGS_MODULE') != 'pathup_backend.settings_v2' and os.environ.get('SENTRY_DSN'):
     sentry_sdk.init(
         dsn=os.environ.get("SENTRY_DSN"),
         integrations=[

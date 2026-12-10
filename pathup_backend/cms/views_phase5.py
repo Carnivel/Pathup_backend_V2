@@ -11,6 +11,7 @@ from rest_framework.response import Response
 
 from colleges.models import College
 from colleges.search_service import (
+    get_colleges_index_uid,
     acquire_rebuild_lock_token,
     get_meilisearch_client,
     reconcile_stale_search_reindex_jobs,
@@ -323,7 +324,7 @@ class StudioIntegrationMeilisearchStatusView(StudioBaseAPIView):
             if client.is_healthy():
                 meili_status['connected'] = True
                 try:
-                    stats = client.get_index('colleges').get_stats()
+                    stats = client.get_index(get_colleges_index_uid()).get_stats()
                     meili_status['index_exists'] = True
                     meili_status['number_of_documents'] = (
                         stats.get('numberOfDocuments', 0) if isinstance(stats, dict) else getattr(stats, 'number_of_documents', 0)
@@ -371,14 +372,14 @@ class StudioIntegrationMeilisearchReindexView(StudioBaseAPIView):
         job = SearchReindexJob.objects.create(
             status=SearchReindexJob.STATUS_QUEUED,
             trigger_source=SearchReindexJob.TRIGGER_STUDIO,
-            index_name='colleges',
+            index_name=get_colleges_index_uid(),
             initiated_by=request.user,
         )
         record_audit_log(
             action='meilisearch_reindex_queued',
             actor=request.user,
             reason=f"Queued Meilisearch atomic rebuild job #{job.id}",
-            metadata={'job_id': job.id, 'index_name': 'colleges'},
+            metadata={'job_id': job.id, 'index_name': job.index_name},
         )
 
         try:

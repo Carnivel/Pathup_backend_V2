@@ -4,6 +4,7 @@ import re
 import uuid
 from urllib.parse import urlparse
 from bs4 import BeautifulSoup
+from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.utils.text import slugify
 
@@ -720,8 +721,11 @@ def validate_and_normalize_blocks(
                 item['row_runs'] = clean_row_runs
             if 'has_header_row' in block:
                 item['has_header_row'] = bool(block['has_header_row'])
-            if b_type == 'comparison_table' and block.get('highlight_col') is not None:
-                item['highlight_col'] = int(block['highlight_col'])
+            if b_type == 'comparison_table' and block.get('highlight_col') not in (None, ''):
+                try:
+                    item['highlight_col'] = int(block['highlight_col'])
+                except (TypeError, ValueError) as exc:
+                    raise ValidationError(f"Block {idx} highlight_col must be an integer.") from exc
             if extra_meta is not None:
                 item['extra'] = extra_meta
             normalized.append(item)
@@ -837,12 +841,19 @@ def validate_and_normalize_blocks(
 
         elif b_type in ('college_embed', 'college_card'):
             college_id = block.get('college_id')
-            if strict and (not isinstance(college_id, int) or college_id <= 0):
+            reference = block.get('catalog_reference')
+            if strict and not reference and (not isinstance(college_id, int) or college_id <= 0):
                 raise ValidationError(f"Block {idx} {b_type} requires a valid integer college_id.")
             if not strict and college_id is not None and (not isinstance(college_id, int) or college_id <= 0):
                 raise ValidationError(f"Block {idx} {b_type} requires a valid integer college_id.")
             note = _clean_text(block.get('note', ''), f'blocks[{idx}].note', max_len=500, allow_empty=True)
             out = {'id': block_id, 'type': b_type, 'college_id': college_id, 'note': note}
+            if reference:
+                if not getattr(settings, 'PATHUP_PHASE3A_COMPATIBILITY', False):
+                    raise ValidationError('The verified catalog reference is unavailable for this application profile.')
+                from core_v2.article_references import validate_block_reference
+                out['catalog_label'] = validate_block_reference(reference, 'college', college_id)
+                out['catalog_reference'] = reference
             snap = _validate_snapshot_meta(block.get('snapshot_meta'), f'blocks[{idx}]')
             if snap is not None:
                 out['snapshot_meta'] = snap
@@ -852,12 +863,19 @@ def validate_and_normalize_blocks(
 
         elif b_type == 'course_card':
             course_id = block.get('course_id')
-            if strict and (not isinstance(course_id, int) or course_id <= 0):
+            reference = block.get('catalog_reference')
+            if strict and not reference and (not isinstance(course_id, int) or course_id <= 0):
                 raise ValidationError(f"Block {idx} course_card requires a valid integer course_id.")
             if not strict and course_id is not None and (not isinstance(course_id, int) or course_id <= 0):
                 raise ValidationError(f"Block {idx} course_card requires a valid integer course_id.")
             note = _clean_text(block.get('note', ''), f'blocks[{idx}].note', max_len=500, allow_empty=True)
             out = {'id': block_id, 'type': 'course_card', 'course_id': course_id, 'note': note}
+            if reference:
+                if not getattr(settings, 'PATHUP_PHASE3A_COMPATIBILITY', False):
+                    raise ValidationError('The verified catalog reference is unavailable for this application profile.')
+                from core_v2.article_references import validate_block_reference
+                out['catalog_label'] = validate_block_reference(reference, 'course', course_id)
+                out['catalog_reference'] = reference
             snap = _validate_snapshot_meta(block.get('snapshot_meta'), f'blocks[{idx}]')
             if snap is not None:
                 out['snapshot_meta'] = snap
@@ -880,9 +898,13 @@ def validate_and_normalize_blocks(
                 if not isinstance(ds, dict):
                     raise ValidationError(f"Block {idx} dataset {d_idx} must be an object.")
                 vals = ds.get('values') or []
+                try:
+                    parsed_vals = [float(v) for v in vals[:len(clean_labels)]]
+                except (TypeError, ValueError) as exc:
+                    raise ValidationError(f"Block {idx} dataset {d_idx} values must be numeric.") from exc
                 clean_datasets.append({
                     'label': _clean_text(str(ds.get('label', 'Series')), f'blocks[{idx}].datasets[{d_idx}].label', max_len=80, allow_empty=not strict),
-                    'values': [float(v) for v in vals[:len(clean_labels)]],
+                    'values': parsed_vals,
                 })
             out = {
                 'id': block_id,
@@ -941,7 +963,11 @@ def validate_and_normalize_blocks(
 
         elif b_type == 'table_of_contents':
             title = _clean_text(block.get('title', 'In This Guide'), f'blocks[{idx}].title', max_len=120, allow_empty=True)
-            max_lvl = int(block.get('max_level', 3))
+            raw_max_lvl = block.get('max_level', 3)
+            try:
+                max_lvl = int(3 if raw_max_lvl in (None, '') else raw_max_lvl)
+            except (TypeError, ValueError) as exc:
+                raise ValidationError(f"Block {idx} max_level must be an integer.") from exc
             out = {
                 'id': block_id,
                 'type': 'table_of_contents',

@@ -279,16 +279,21 @@ def _delete_stale_temp_indexes(client, *, keep_uids: set[str]):
         results = all_indexes.get('results', []) if isinstance(all_indexes, dict) else getattr(all_indexes, 'results', [])
         for idx in results:
             uid = idx.get('uid') if isinstance(idx, dict) else getattr(idx, 'uid', '')
-            if uid and uid.startswith('colleges_v_') and uid not in keep_uids:
+            if uid and uid.startswith(f'{get_colleges_index_uid()}_v_') and uid not in keep_uids:
                 client.delete_index(uid)
     except Exception as exc:
         logger.warning("Cleanup of stale Meilisearch temp indexes encountered error: %s", exc)
 
 
-def initialize_index(index_name='colleges'):
+def get_colleges_index_uid():
+    return getattr(settings, 'PATHUP_COLLEGES_INDEX', 'colleges')
+
+
+def initialize_index(index_name=None):
     """
     Safely creates and configures the index if it doesn't already exist.
     """
+    index_name = index_name or get_colleges_index_uid()
     client = get_meilisearch_client()
     if not wait_for_meilisearch(client):
         print("Warning: Meilisearch is not available.")
@@ -508,7 +513,7 @@ def rebuild_colleges_index(job_id: int, lock_token: str = '', on_before_swap_hoo
     client = get_meilisearch_client()
     job = SearchReindexJob.objects.get(pk=job_id)
     version_suffix = datetime.now().strftime('%Y%m%d_%H%M%S_%f')[:20]
-    temp_index_name = f"colleges_v_{version_suffix}"
+    temp_index_name = f"{get_colleges_index_uid()}_v_{version_suffix}"
 
     job.status = SearchReindexJob.STATUS_RUNNING
     job.temp_index_name = temp_index_name
@@ -579,10 +584,10 @@ def rebuild_colleges_index(job_id: int, lock_token: str = '', on_before_swap_hoo
 
         # Ensure target alias exists on fresh nodes before swap
         try:
-            client.get_index('colleges')
+            client.get_index(get_colleges_index_uid())
         except meilisearch.errors.MeilisearchApiError as e:
             if e.code == 'index_not_found':
-                initialize_index('colleges')
+                initialize_index(get_colleges_index_uid())
             else:
                 raise
 
@@ -601,7 +606,7 @@ def rebuild_colleges_index(job_id: int, lock_token: str = '', on_before_swap_hoo
             job.heartbeat_at = timezone.now()
             job.save(update_fields=['status', 'heartbeat_at'])
 
-            swap_task = client.swap_indexes([{'indexes': ['colleges', temp_index_name]}])
+            swap_task = client.swap_indexes([{'indexes': [get_colleges_index_uid(), temp_index_name]}])
             swap_uid = _task_uid(swap_task)
             job.swap_task_uid = swap_uid
             job.save(update_fields=['swap_task_uid'])

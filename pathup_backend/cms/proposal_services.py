@@ -2,7 +2,7 @@ import hashlib
 import json
 import re
 from urllib.parse import urlparse
-from django.db import transaction
+from django.db import connection, transaction
 from django.db.models import Q
 from django.utils import timezone
 
@@ -35,7 +35,7 @@ from .permissions import (
     get_user_cms_roles,
 )
 from .scoping import assert_states_authorized, get_user_region_scope
-from .services import CMSError, notify_other_super_admins
+from .services import CMSError, format_actor_role_label, notify_other_super_admins
 
 CONSEQUENTIAL_PROPOSAL_FIELDS = {
     'nirf_rank',
@@ -57,6 +57,17 @@ def _raise_err(code: str, message: str, *, status_code: int = 400, details: dict
     err.code = code
     err.status_code = status_code
     raise err
+
+
+def _lock_proposal(proposal_id):
+    from pathup_backend.pilot import principal
+    if connection.settings_dict["USER"] in {
+        "pathup_v3a_editor", "pathup_v3a_reviewer", "pathup_v3a_web_editor", "pathup_v3a_web_reviewer",
+        *(principal(role, rehearsal) for rehearsal in (True, False) for role in ("editor", "reviewer")),
+    }:
+        from core_v2.proposal import lock_scoped_proposal
+        return lock_scoped_proposal(proposal_id)
+    return DataProposal.objects.select_for_update().filter(pk=proposal_id).first()
 
 
 def _hash_payload(data) -> str:
@@ -272,6 +283,9 @@ def create_data_proposal(
     source_type: str = 'studio',
     batch_id: str = '',
 ) -> DataProposal:
+    if target_type == 'core_v2':
+        from core_v2.proposal import create
+        return create(actor, proposed_payload, title=title, note=summary_note)
     roles = get_user_cms_roles(actor)
     if not (roles & {ROLE_DATA_EDITOR, ROLE_SEO_MANAGER, ROLE_CONTENT_MANAGER, ROLE_PUBLISHER, ROLE_SUPER_ADMIN}):
         _raise_err('permission_denied', 'Current role cannot author Core data proposals.', status_code=403)
@@ -388,7 +402,7 @@ def create_data_proposal(
     EditorialAuditLog.objects.create(
         actor=actor,
         actor_username=actor.username,
-        actor_role=','.join(sorted(roles)),
+        actor_role=format_actor_role_label(roles, is_superuser=bool(getattr(actor, 'is_superuser', False))),
         action='data_proposal_created',
         proposal_id=proposal.id,
         target_type=proposal.target_type,
@@ -416,9 +430,12 @@ def save_draft_proposal(
     proposed_payload: dict | None = None,
     evidence_items: list | None = None,
 ) -> DataProposal:
-    proposal = DataProposal.objects.select_for_update().filter(pk=proposal_id).first()
+    proposal = _lock_proposal(proposal_id)
     if not proposal:
         _raise_err('not_found', 'Proposal not found.', status_code=404)
+    if proposal.target_type == 'core_v2':
+        from core_v2.proposal import edit
+        return edit(proposal, actor, title=title, note=summary_note, payload=proposed_payload)
     if proposal.is_frozen or proposal.status != DataProposal.STATUS_DRAFT:
         _raise_err(
             'proposal_frozen',
@@ -452,9 +469,12 @@ def save_draft_proposal(
 
 @transaction.atomic
 def submit_proposal_for_review(proposal_id: int, actor) -> DataProposal:
-    proposal = DataProposal.objects.select_for_update().filter(pk=proposal_id).first()
+    proposal = _lock_proposal(proposal_id)
     if not proposal:
         _raise_err('not_found', 'Proposal not found.', status_code=404)
+    if proposal.target_type == 'core_v2':
+        from core_v2.proposal import submit
+        return submit(proposal, actor)
     if proposal.status != DataProposal.STATUS_DRAFT:
         _raise_err('invalid_transition', f"Only DRAFT proposals can be submitted (status: {proposal.status}).", status_code=409)
 
@@ -507,7 +527,7 @@ def submit_proposal_for_review(proposal_id: int, actor) -> DataProposal:
     EditorialAuditLog.objects.create(
         actor=actor,
         actor_username=actor.username,
-        actor_role=','.join(sorted(get_user_cms_roles(actor))),
+        actor_role=format_actor_role_label(get_user_cms_roles(actor), is_superuser=bool(getattr(actor, 'is_superuser', False))),
         action='data_proposal_submitted',
         proposal_id=proposal.id,
         target_type=proposal.target_type,
@@ -547,9 +567,12 @@ def decide_proposal_review(
     review_note: str = '',
     override_reason: str = '',
 ) -> tuple[DataProposal, DataProposal | None]:
-    proposal = DataProposal.objects.select_for_update().filter(pk=proposal_id).first()
+    proposal = _lock_proposal(proposal_id)
     if not proposal:
         _raise_err('not_found', 'Proposal not found.', status_code=404)
+    if proposal.target_type == 'core_v2':
+        from core_v2.proposal import review
+        return review(proposal, reviewer, decision, review_note)
     if proposal.status != DataProposal.STATUS_IN_REVIEW:
         _raise_err('invalid_transition', f"Proposal must be IN_REVIEW for decision (current: {proposal.status}).", status_code=409)
 
@@ -647,7 +670,7 @@ def decide_proposal_review(
     EditorialAuditLog.objects.create(
         actor=reviewer,
         actor_username=reviewer.username,
-        actor_role=','.join(sorted(roles)),
+        actor_role=format_actor_role_label(roles, is_superuser=bool(getattr(reviewer, 'is_superuser', False))),
         action=f"data_proposal_{decision.lower()}",
         proposal_id=proposal.id,
         target_type=proposal.target_type,
@@ -661,9 +684,12 @@ def decide_proposal_review(
 @transaction.atomic
 def reconcile_conflicted_proposal(proposal_id: int, actor, *, resolved_payload: dict | None = None) -> DataProposal:
     """Create a fresh un-frozen DRAFT rebased onto live Core version after a 409 conflict."""
-    proposal = DataProposal.objects.select_for_update().filter(pk=proposal_id).first()
+    proposal = _lock_proposal(proposal_id)
     if not proposal:
         _raise_err('not_found', 'Proposal not found.', status_code=404)
+    if proposal.target_type == 'core_v2':
+        from core_v2.proposal import reconcile
+        return reconcile(proposal, actor, resolved_payload)
     if proposal.status != DataProposal.STATUS_CONFLICT:
         _raise_err('invalid_transition', 'Only CONFLICT proposals can be reconciled.', status_code=409)
 
@@ -719,7 +745,7 @@ def reconcile_conflicted_proposal(proposal_id: int, actor, *, resolved_payload: 
     EditorialAuditLog.objects.create(
         actor=actor,
         actor_username=actor.username,
-        actor_role=','.join(sorted(get_user_cms_roles(actor))),
+        actor_role=format_actor_role_label(get_user_cms_roles(actor), is_superuser=bool(getattr(actor, 'is_superuser', False))),
         action='data_proposal_reconciled',
         proposal_id=reconciled.id,
         target_type=reconciled.target_type,
@@ -730,10 +756,14 @@ def reconcile_conflicted_proposal(proposal_id: int, actor, *, resolved_payload: 
     return reconciled
 
 
-def publish_data_proposal(proposal_id: int, publisher, *, override_reason: str = '') -> dict:
+def publish_data_proposal(proposal_id: int, publisher, *, override_reason: str = '',
+                          idempotency_key: str | None = None, expected_digest: str | None = None) -> dict:
     proposal = DataProposal.objects.filter(pk=proposal_id).first()
     if not proposal:
         _raise_err('not_found', 'Proposal not found.', status_code=404)
+    if proposal.target_type == 'core_v2':
+        from core_v2.publication import publish
+        return publish(proposal_id, publisher, idempotency_key=idempotency_key, expected_digest=expected_digest)
 
     roles = get_user_cms_roles(publisher)
     if not (roles & {ROLE_PUBLISHER, ROLE_SUPER_ADMIN}):
@@ -772,6 +802,24 @@ def publish_data_proposal(proposal_id: int, publisher, *, override_reason: str =
             link_path='/studio/audit-logs',
         )
     return res
+
+
+def publish_owner_direct_proposal(proposal_id: int, actor, *, idempotency_key: str | None = None,
+                                  expected_digest: str | None = None, override_reason: str = '') -> dict:
+    """Explicitly authorized Super Admin direct publication for manual studio Core V2 proposals."""
+    proposal = DataProposal.objects.filter(pk=proposal_id).first()
+    if not proposal:
+        _raise_err('not_found', 'Proposal not found.', status_code=404)
+    if proposal.target_type != 'core_v2':
+        _raise_err('unsupported_target', 'Owner direct publication is only supported for Core V2 catalog proposals.')
+    from core_v2.publication import publish_owner_direct
+    return publish_owner_direct(
+        proposal_id,
+        actor,
+        idempotency_key=idempotency_key,
+        expected_digest=expected_digest,
+        override_reason=override_reason,
+    )
 
 
 @transaction.atomic
