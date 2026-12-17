@@ -15,7 +15,7 @@ from v2_local import (
     REDIS_PORT, REDIS_ROOT, REDIS_VAULT, V2, _mysql_datadir_pids, assert_local_instance, connect,
     launch_meili, launch_redis, load_vault, mysql_command, start_instance, wait_for_mysql, windows_protect,
 )
-from v2_pilot import PROCESS_PORTS, frontend_env, serving_secrets, verify_gateway
+from v2_pilot import PROCESS_PORTS, frontend_env, serving_secrets, sync_serving_generation, verify_gateway
 
 
 PORTS = {"mysql-v2": PORT, "redis-v2": REDIS_PORT, "meilisearch-v2": MEILI_PORT,
@@ -118,6 +118,7 @@ class Pilot:
             launch_meili(MEILI_PORT, MEILI_ROOT, self.credentials["search"], restrict=False)
         if not self.confirm("meilisearch-v2"):
             raise RuntimeError("Meilisearch V2 is not ready")
+        sync_serving_generation(services=self.credentials)
         existing = {role: SimpleNamespace(pid=planned[PORTS[role]][0][1], poll=lambda: None)
                     for role in (*PROCESS_PORTS, "gateway") if planned[PORTS[role]]}
         verify_gateway(rehearsal=False, keep=True, existing=existing)

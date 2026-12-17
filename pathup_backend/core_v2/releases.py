@@ -15,7 +15,7 @@ from cms.models import EditorialAuditLog
 from cms.permissions import ROLE_PUBLISHER
 
 from .catalog_payloads import CompatibilityPayloads, pick
-from .evidence import assess_authority, canonical_value, digest
+from .evidence import VerificationStatus, assess_authority, canonical_value, digest, versions_verification_summary
 from .fee_math import BASES, RECURRING
 from .governance import (
     AssertionEvidence, EffectiveSelection, FieldAssertion, ProjectionWatermark, PublicCollegeProjection,
@@ -135,7 +135,10 @@ def comparable_fee(components, basis):
     return amount if amount < Decimal("100000000000000") else None
 
 
-def _project(release, available, selected):
+def _project(release, available, selected, *, verification=None):
+    verification = verification or versions_verification_summary(available, release.selection_at)
+    overall_statuses = verification["overall_statuses"]
+    last_verified_map = verification["last_verified_at"]
     by_kind = defaultdict(list)
     lookup = {}
     for version in available:
@@ -143,7 +146,7 @@ def _project(release, available, selected):
         by_kind[snapshot["kind"]].append(version)
         lookup[snapshot["object_key"]] = version.object_id
 
-    compatibility = CompatibilityPayloads(release, by_kind)
+    compatibility = CompatibilityPayloads(release, by_kind, verification=verification)
     colleges = {}
     for version in by_kind["campus"]:
         fields = version.typed_snapshot["fields"]
@@ -178,6 +181,7 @@ def _project(release, available, selected):
             policies[(fields["academic_year_id"], fields["fee_audience_id"], fields["cohort_rule"],
                       fields["study_year_rule"], fields["measurement_basis"])].append(version)
     components = defaultdict(list)
+    component_versions = defaultdict(list)
     rejected_schedules = {
         row.typed_snapshot["fields"]["schedule_id"] for row in selected
         if row.typed_snapshot["kind"] == "fee_component"
@@ -187,6 +191,7 @@ def _project(release, available, selected):
     for version in by_kind["fee_component"]:
         fields = version.typed_snapshot["fields"]
         components[fields["schedule_id"]].append(fields)
+        component_versions[fields["schedule_id"]].append(version)
 
     projected = []
     for version in by_kind["fee_schedule"]:
@@ -202,15 +207,47 @@ def _project(release, available, selected):
                 continue
             boundaries.append(due)
         lines = components[snapshot["object_key"]]
+        comp_vers = component_versions[snapshot["object_key"]]
+        req_comp_vers = [cv for cv in comp_vers if cv.typed_snapshot["fields"].get("required_flag")]
+        sched_status = overall_statuses.get(version.pk, VerificationStatus.UNVERIFIED)
+        schedule_verified = (
+            sched_status == VerificationStatus.VERIFIED
+            and bool(lines)
+            and all(overall_statuses.get(cv.pk) == VerificationStatus.VERIFIED for cv in req_comp_vers)
+        )
+        if not schedule_verified and sched_status == VerificationStatus.VERIFIED:
+            # Required components are unverified/outdated/conflicting.
+            comp_states = {overall_statuses.get(cv.pk, VerificationStatus.UNVERIFIED) for cv in req_comp_vers}
+            if VerificationStatus.CONFLICTING in comp_states:
+                sched_status = VerificationStatus.CONFLICTING
+            elif VerificationStatus.OUTDATED in comp_states:
+                sched_status = VerificationStatus.OUTDATED
+            elif VerificationStatus.PENDING_VERIFICATION in comp_states:
+                sched_status = VerificationStatus.PENDING_VERIFICATION
+            else:
+                sched_status = VerificationStatus.UNVERIFIED
+        sched_verified_at = last_verified_map.get(version.pk) if schedule_verified else None
+        ay_label = compatibility.year(fields["academic_year_id"])
+        v_label = (
+            f"Fee verified for academic year {ay_label}" if (schedule_verified and ay_label)
+            else ("Fee verified" if schedule_verified else "Reported fee — not independently verified")
+        )
         offering.payload["fee_schedules"].append({
             "schedule": snapshot["object_key"], "version": version.pk,
-            "academic_year": compatibility.year(fields["academic_year_id"]),
+            "academic_year": ay_label,
             "audience": compatibility.label(fields["fee_audience_id"]),
             "cohort": compatibility.year(fields["cohort_year_id"]),
+            "verification_status": sched_status,
+            "is_verified": schedule_verified,
+            "last_verified_at": sched_verified_at.isoformat() if sched_verified_at else None,
+            "verification_label": v_label,
             **pick(fields, "currency", "study_year_scope", "effective_from", "effective_to"),
             "components": [pick(line, "component_code", "variant_code", "billing_unit", "amount",
                                 "cadence_count", "status", "required_flag", "refundable_flag") for line in lines],
         })
+        # Safeguard: only verified fee schedules enter PublicFeeProjection for comparison/affordability/filtering.
+        if not schedule_verified:
+            continue
         for basis in sorted(BASES):
             policy_key = (fields["academic_year_id"], fields["fee_audience_id"],
                           f'cohort:{fields["cohort_year_id"]}', fields["study_year_scope"], basis)
@@ -244,8 +281,9 @@ def prepare_locked(cursor, actor, at):
     versions = [selection.version for selection in EffectiveSelection.objects.filter(
         Q(valid_to__isnull=True) | Q(valid_to__gt=at), valid_from__lte=at,
     ).exclude(version__action="withdraw").select_related("version__publication").order_by("object_id")]
-    approved, expiry = _verified_versions(versions, at)
-    available = _supported_versions(approved)
+    verification = versions_verification_summary(versions, at)
+    expiry = verification["deadlines"]
+    available = _supported_versions(versions)
     boundaries = [expiry[item.pk] for item in available if item.pk in expiry]
     for field in ("valid_from", "valid_to"):
         boundary = EffectiveSelection.objects.filter(**{field + "__gt": at}).aggregate(
@@ -260,7 +298,7 @@ def prepare_locked(cursor, actor, at):
         selection_manifest={}, selection_manifest_ref=f"mysql:cv2_published_release:{key}",
         selection_manifest_hash=digest({}), policy_versions=[], created_by=actor, created_at=timezone.now(),
     )
-    counts, policy_boundaries = _project(release, available, versions)
+    counts, policy_boundaries = _project(release, available, versions, verification=verification)
     boundaries.extend(policy_boundaries)
     release.valid_until = min(boundaries, default=None)
     release.policy_versions = sorted(item.pk for item in available

@@ -24,11 +24,13 @@ from cms.views import StudioBaseAPIView, handle_cms_errors
 from pathup_backend.pilot import compatibility_enabled, principal
 
 from .catalog_payloads import public_url
-from .evidence import digest
-from .governance import (AssertionEvidence, CatalogPublication, CorrectionReport, ProjectionWatermark, ProposalTarget, PublicationCursor,
-                         PublicationOutboxLink, PublishedRelease, RecordVersion, SourceDocument, SourceLocator)
+from .evidence import VerificationStatus, digest, evidence_for, versions_verification_summary
+from .governance import (AssertionEvidence, CatalogPublication, CorrectionReport, FieldAssertion, ProjectionWatermark,
+                         ProposalTarget, PublicationCursor, PublicationOutboxLink, PublishedRelease, RecordVersion,
+                         SourceDocument, SourceLocator)
 from .models import CatalogObject, IdentityBinding
 from .proposal import (
+    exceeds_guided_limit,
     authorize, authorize_publisher_or_owner, field_differences, fields_for,
     is_authorized_owner_direct_publisher, validate_payload,
 )
@@ -42,8 +44,8 @@ class CatalogStudioAuthentication(CMSJWTAuthentication):
 
 
 OPERATIONS = {
-    "editor": {"create", "edit", "submit", "reconcile"},
-    "reviewer": {"review", "review_source"},
+    "editor": {"create", "edit", "submit", "reconcile", "attach_evidence"},
+    "reviewer": {"review", "review_source", "verify_field"},
     "publisher": {"publish", "owner_direct_publish", "activate", "register_source", "register_locator"},
     "prepare": {"prepare"},
     "projector": {"deliver"},
@@ -82,7 +84,7 @@ def entity_label(fields):
 def guided_claims(payload):
     """Resolve locator selections into the same canonical claims used by advanced clients."""
     targets = validate_payload(payload)
-    if len(targets) > 5:
+    if exceeds_guided_limit(targets):
         raise ValidationError("Save a maximum of five targets per proposal. Publish prerequisite records first.")
     keys = {target["object_key"]: target["kind"] for target in targets if target["action"] == "create"}
     seen = set()
@@ -115,7 +117,7 @@ def guided_claims(payload):
             if key in seen or entity_versions(kind).filter(**filters).exists():
                 raise ValidationError(f"A matching {kind.replace('_', ' ')} already exists. Choose the existing record.")
             seen.add(key)
-        for name, claim in target["claims"].items():
+        for name, claim in target.setdefault("claims", {}).items():
             if not isinstance(claim, dict) or set(claim) != {"locator_id"}:
                 continue
             locator = claim["locator_id"]
@@ -262,9 +264,19 @@ class CatalogStudio(StudioBaseAPIView):
             differences = field_differences(proposal)
             relation_keys = set()
             proposed_labels = {}
+            base_snapshot = proposal.base_snapshot or {}
             for target in proposal.proposed_payload["targets"]:
                 schema = fields_for(target["kind"])
                 proposed_labels[target["object_key"]] = entity_label(target["fields"])
+                if target["action"] != "create":
+                    relation_keys.add(target["object_key"])
+                base_fields = base_snapshot.get(target["object_key"], {}).get("fields", {})
+                for name, value in base_fields.items():
+                    if name in schema and _reference(schema[name]):
+                        try:
+                            relation_keys.add(str(UUID(value)))
+                        except (ValueError, TypeError, AttributeError):
+                            continue
                 for name, difference in differences[target["object_key"]].items():
                     if not _reference(schema[name]):
                         continue
@@ -276,6 +288,7 @@ class CatalogStudio(StudioBaseAPIView):
             labels = catalog_labels(relation_keys)
             labels.update({key: value for key, value in proposed_labels.items() if value})
             return Response({**payload, "payload": proposal.proposed_payload, "differences": differences,
+                             "base_snapshot": base_snapshot,
                              "reference_labels": labels,
                              "conflict": proposal.conflict_context, "payload_hash": proposal.payload_hash,
                              "capabilities": capabilities, "publication": publication})
@@ -285,6 +298,10 @@ class CatalogStudio(StudioBaseAPIView):
             return Response({"results": {kind: sorted(fields_for(kind)) for kind in TYPED_RECORDS}})
         if resource == "entities":
             return Response(entities(request.query_params))
+        if resource == "dashboard_summary":
+            return Response(self.dashboard_summary(request.query_params))
+        if resource == "verification_queue":
+            return Response(self.verification_queue(request.query_params))
         if resource == "versions":
             key = request.query_params.get("key", "")
             try:
@@ -364,7 +381,194 @@ class CatalogStudio(StudioBaseAPIView):
 
     @staticmethod
     def proposals():
-        return DataProposal.objects.filter(target_type="core_v2").select_related("created_by", "reviewed_by")
+        return DataProposal.objects.filter(target_type="core_v2").select_related("created_by", "submitted_by", "reviewed_by")
+
+    @classmethod
+    def dashboard_summary(cls, params):
+        from cms.scoping import DEFAULT_KEY_REGIONS
+
+        region_filter = (params.get("region") or "").strip()
+        campus_versions = list(entity_versions("campus").exclude(action="withdraw").select_related("object"))
+        course_versions = list(entity_versions("course").exclude(action="withdraw").select_related("object"))
+        offering_versions = list(entity_versions("offering").exclude(action="withdraw").select_related("object"))
+        fee_versions = list(entity_versions("fee_schedule").exclude(action="withdraw"))
+        affiliation_versions = list(entity_versions("affiliation").exclude(action="withdraw"))
+        accred_versions = list(entity_versions("accreditation_award").exclude(action="withdraw"))
+
+        state_keys = {
+            (row.typed_snapshot or {}).get("fields", {}).get("state_id")
+            for row in campus_versions
+        } - {None}
+        state_labels = catalog_labels(state_keys) if state_keys else {}
+
+        campus_by_key = {}
+        for row in campus_versions:
+            fields = (row.typed_snapshot or {}).get("fields") or {}
+            key = str(row.object.public_key)
+            state_name = (state_labels.get(fields.get("state_id")) or "").strip()
+            campus_by_key[key] = {
+                "object_id": row.object_id,
+                "name": fields.get("display_name") or key,
+                "state": state_name,
+                "website_url": fields.get("website_url"),
+            }
+
+        affiliated_campuses = {
+            (row.typed_snapshot or {}).get("fields", {}).get("campus_id")
+            for row in affiliation_versions
+            if (row.typed_snapshot or {}).get("fields", {}).get("scope_kind") == "campus"
+        }
+        accredited_subjects = {
+            (row.typed_snapshot or {}).get("fields", {}).get("subject_id")
+            for row in accred_versions
+            if (row.typed_snapshot or {}).get("fields", {}).get("award_status") == "active"
+        }
+        fee_offerings = {
+            (row.typed_snapshot or {}).get("fields", {}).get("offering_id")
+            for row in fee_versions
+        }
+
+        active_offerings = []
+        offerings_by_campus = {}
+        for row in offering_versions:
+            fields = (row.typed_snapshot or {}).get("fields") or {}
+            if fields.get("offering_status") != "active":
+                continue
+            key = str(row.object.public_key)
+            campus_key = fields.get("campus_id")
+            if campus_key not in campus_by_key:
+                continue
+            active_offerings.append((key, campus_key, fields.get("course_id")))
+            offerings_by_campus[campus_key] = offerings_by_campus.get(campus_key, 0) + 1
+
+        if region_filter:
+            scoped_campuses = {
+                k: v for k, v in campus_by_key.items()
+                if v["state"].lower() == region_filter.lower()
+            }
+        else:
+            scoped_campuses = campus_by_key
+
+        scoped_offerings = [o for o in active_offerings if o[1] in scoped_campuses]
+        committed_colleges = len(scoped_campuses)
+        committed_offerings = len(scoped_offerings)
+        committed_offerings_with_fees = sum(1 for o_key, _, _ in scoped_offerings if o_key in fee_offerings)
+        committed_courses = (
+            len({c_id for _, _, c_id in scoped_offerings if c_id})
+            if region_filter else len(course_versions)
+        )
+
+        if committed_colleges > 0:
+            with_web = sum(1 for v in scoped_campuses.values() if v.get("website_url"))
+            with_univ = sum(1 for k in scoped_campuses if k in affiliated_campuses)
+            with_courses = sum(1 for k in scoped_campuses if offerings_by_campus.get(k, 0) > 0)
+            with_accred = sum(1 for k in scoped_campuses if k in accredited_subjects)
+            college_cov = round(((with_web + with_univ + with_courses + with_accred) / (4 * committed_colleges)) * 100)
+        else:
+            college_cov = 0
+        course_cov = round((committed_offerings_with_fees / committed_offerings) * 100) if committed_offerings > 0 else 0
+
+        region_rows = []
+        target_regions = [region_filter] if region_filter else DEFAULT_KEY_REGIONS
+        for reg in target_regions:
+            reg_campuses = {k: v for k, v in campus_by_key.items() if v["state"].lower() == reg.lower()}
+            r_col_cnt = len(reg_campuses)
+            r_course_cnt = sum(offerings_by_campus.get(k, 0) for k in reg_campuses)
+            if r_col_cnt > 0:
+                rw = sum(1 for v in reg_campuses.values() if v.get("website_url"))
+                ru = sum(1 for k in reg_campuses if k in affiliated_campuses)
+                rc = sum(1 for k in reg_campuses if offerings_by_campus.get(k, 0) > 0)
+                r_cov = round(((rw + ru + rc) / (3 * r_col_cnt)) * 100)
+            else:
+                r_cov = 0
+            region_rows.append({"region": reg, "colleges": r_col_cnt, "courses": r_course_cnt, "coverage": r_cov})
+
+        open_qs = cls.proposals().filter(status__in=OPEN_PROPOSALS)
+        status_counts = {
+            row["status"]: row["count"]
+            for row in open_qs.order_by().values("status").annotate(count=Count("pk"))
+        }
+        pending_statuses = (DataProposal.STATUS_IN_REVIEW, DataProposal.STATUS_APPROVED, DataProposal.STATUS_CONFLICT)
+        pending_proposals_count = sum(status_counts.get(st, 0) for st in pending_statuses)
+        pending_proposals = list(open_qs.filter(status__in=pending_statuses).order_by("-updated_at")[:10])
+
+        draft_colleges = 0
+        draft_courses = 0
+        draft_offerings = 0
+        for prop in open_qs.order_by("-updated_at")[:200]:
+            for target in (prop.proposed_payload or {}).get("targets", []):
+                if target.get("action") != "create":
+                    continue
+                kind = target.get("kind")
+                if kind == "campus":
+                    draft_colleges += 1
+                elif kind == "course":
+                    draft_courses += 1
+                elif kind == "offering":
+                    draft_offerings += 1
+
+        corr_qs = CorrectionReport.objects.filter(status__in=["pending", "in_review"])
+        pending_corrections_count = corr_qs.count()
+        pending_corrections = list(corr_qs.order_by("-created_at")[:10])
+        campus_name_by_id = {v["object_id"]: v["name"] for v in campus_by_key.values()}
+
+        review_queue = []
+        for prop in pending_proposals:
+            submitter = (
+                prop.submitted_by.username if prop.submitted_by_id
+                else (prop.created_by.username if prop.created_by_id else "editor")
+            )
+            review_queue.append({
+                "id": f"proposal-{prop.pk}",
+                "item_id": prop.pk,
+                "title": prop.title,
+                "type": f"Data ({prop.status})",
+                "submitted_by": submitter,
+                "created_at": (prop.submitted_at or prop.updated_at).isoformat(),
+                "href": f"/studio/catalog-v2/{prop.pk}",
+            })
+        for cr in pending_corrections:
+            review_queue.append({
+                "id": f"correction-{cr.pk}",
+                "item_id": cr.pk,
+                "title": f"{campus_name_by_id.get(cr.campus_id, 'Campus')} ({cr.field_name})",
+                "type": "Correction",
+                "submitted_by": cr.reporter_email or "Public Report",
+                "created_at": cr.created_at.isoformat(),
+                "href": "/studio/verification",
+            })
+        review_queue.sort(key=lambda r: r["created_at"], reverse=True)
+
+        latest_pub = CatalogPublication.objects.order_by("-commit_position").values_list("commit_position", flat=True).first()
+        latest_active = (
+            PublishedRelease.objects.filter(activated_at__isnull=False, invalidated_at__isnull=True)
+            .order_by("-commit_position")
+            .values_list("commit_position", flat=True)
+            .first()
+        )
+        pending_release_activation = bool(latest_pub and (latest_active is None or latest_pub > latest_active))
+
+        return {
+            "kpis": {
+                "committed_colleges": committed_colleges,
+                "draft_colleges": draft_colleges,
+                "committed_courses": committed_courses,
+                "draft_courses": draft_courses,
+                "committed_offerings": committed_offerings,
+                "draft_offerings": draft_offerings,
+                "offerings_with_fees": committed_offerings_with_fees,
+                "pending_proposals": pending_proposals_count,
+                "draft_proposals": status_counts.get(DataProposal.STATUS_DRAFT, 0) + status_counts.get(DataProposal.STATUS_CHANGES_REQUESTED, 0),
+                "pending_corrections": pending_corrections_count,
+            },
+            "coverage": {
+                "colleges_percent": college_cov,
+                "courses_percent": course_cov,
+            },
+            "region_breakdown": region_rows,
+            "review_queue": review_queue[:8],
+            "pending_release_activation": pending_release_activation,
+        }
 
     @staticmethod
     def capabilities(actor):
@@ -417,6 +621,8 @@ class CatalogStudio(StudioBaseAPIView):
             if operation in ("review_source", "register_source"):
                 from .studio_sources import register_source
                 return register_source(request.user, operation, body)
+            if operation in ("attach_evidence", "verify_field"):
+                return self.evidence_operation(request, operation, body)
             if operation in ("prepare", "deliver"):
                 return self.projection_operation(request, operation, body)
             if operation == "activate":
@@ -445,12 +651,26 @@ class CatalogStudio(StudioBaseAPIView):
                 preview_evidence(current)
             proposal = submit_proposal_for_review(proposal_id, request.user)
         elif operation == "edit":
-            proposal = save_draft_proposal(proposal_id, request.user, proposed_payload=payload)
+            proposal = save_draft_proposal(
+                proposal_id,
+                request.user,
+                title=body.get("title"),
+                summary_note=body.get("summary_note"),
+                proposed_payload=payload,
+                expected_digest=body.get("payload_hash"),
+            )
         elif operation == "review":
             proposal, _ = decide_proposal_review(proposal_id, request.user, decision=body.get("decision"),
                                                   review_note=body.get("review_note", ""))
         elif operation == "reconcile":
-            proposal = reconcile_conflicted_proposal(proposal_id, request.user, resolved_payload=payload)
+            proposal = reconcile_conflicted_proposal(
+                proposal_id,
+                request.user,
+                resolved_payload=payload,
+                title=body.get("title"),
+                summary_note=body.get("summary_note"),
+                expected_digest=body.get("payload_hash"),
+            )
         elif operation == "publish":
             result = publish_data_proposal(proposal_id, request.user, idempotency_key=body.get("idempotency_key"),
                                            expected_digest=body.get("payload_hash"))
@@ -526,6 +746,141 @@ class CatalogStudio(StudioBaseAPIView):
             if not outcome["succeeded"]:
                 return Response({"position": position, "outcome": outcome["outcome"]}, status=409)
         return Response({"position": position, "complete": not pending.exists()})
+
+    @staticmethod
+    def verification_queue(params):
+        kind = params.get("kind") or "campus"
+        if kind not in TYPED_RECORDS:
+            raise ValidationError({"kind": "Choose a supported catalog entity type."})
+        status_filter = params.get("status")
+        q = (params.get("q") or "").strip().lower()
+        state_filter = (params.get("state") or "").strip()
+        academic_year_filter = (params.get("academic_year") or "").strip()
+        last_verified_before = (params.get("last_verified_before") or "").strip()
+
+        versions = list(entity_versions(kind).exclude(action="withdraw").select_related("object").order_by("-pk")[:500])
+        summary = versions_verification_summary(versions)
+        rows = []
+        for version in versions:
+            fields = (version.typed_snapshot or {}).get("fields") or {}
+            label = entity_label(fields) or str(version.object.public_key)
+            if q and q not in label.lower() and q not in str(version.object.public_key).lower():
+                continue
+            if state_filter and str(fields.get("state_id") or "") != state_filter:
+                continue
+            if academic_year_filter and str(fields.get("academic_year_id") or "") != academic_year_filter:
+                continue
+            v_status = summary["overall_statuses"].get(version.pk, VerificationStatus.UNVERIFIED)
+            f_statuses = summary["field_statuses"].get(version.pk, {})
+            missing_fields = [f for f, st in f_statuses.items() if st != VerificationStatus.VERIFIED]
+            last_v = summary["last_verified_at"].get(version.pk)
+            if last_verified_before and last_v and last_v.isoformat() > last_verified_before:
+                continue
+            if status_filter:
+                if status_filter == "missing_evidence" and not missing_fields:
+                    continue
+                elif status_filter != "missing_evidence" and v_status != status_filter:
+                    continue
+            rows.append({
+                "version_id": version.pk,
+                "object_key": str(version.object.public_key),
+                "kind": kind,
+                "label": label,
+                "verification_status": v_status,
+                "field_statuses": f_statuses,
+                "missing_evidence_fields": missing_fields,
+                "last_verified_at": last_v.isoformat() if last_v else None,
+            })
+        limit, offset = page_values(params)
+        return {"count": len(rows), "results": rows[offset:offset + limit]}
+
+    @staticmethod
+    def evidence_operation(request, operation, body):
+        from django.db import transaction
+        from cms.models import EditorialAuditLog
+
+        if operation == "verify_field":
+            authorize(request.user, ROLE_DATA_REVIEWER)
+        else:
+            authorize(request.user, ROLE_DATA_EDITOR)
+
+        version_id = body.get("version_id")
+        field_code = body.get("field_code")
+        locator_id = body.get("locator_id")
+        role = body.get("role") or "supports"
+        decision_ref = body.get("decision_ref")
+        note = (body.get("note") or "").strip()
+
+        if type(version_id) is not int or version_id < 1 or not isinstance(field_code, str) or not field_code:
+            raise ValidationError("Choose a valid record version and field.")
+        if type(locator_id) is not int or locator_id < 1:
+            raise ValidationError({"locator_id": "Choose a registered source locator."})
+        if role not in ("supports", "contradicts", "supersedes"):
+            raise ValidationError({"role": "Choose a valid evidence role."})
+
+        version = get_object_or_404(RecordVersion.objects.select_related("object"), pk=version_id)
+        snapshot = version.typed_snapshot or {}
+        kind = snapshot.get("kind")
+        fields = snapshot.get("fields") or {}
+        if field_code not in fields or fields[field_code] is None:
+            raise ValidationError({"field_code": "Field is not present or is null on this version."})
+        value = fields[field_code]
+        now = timezone.now()
+
+        with transaction.atomic():
+            if operation == "verify_field":
+                if role == "contradicts":
+                    raise ValidationError({"role": "Conflicting evidence cannot mark a field as verified."})
+                claim = {
+                    "value_digest": digest(value),
+                    "links": [{"locator_id": locator_id, "role": role, "decision_ref": decision_ref}],
+                }
+                edges, review_due = evidence_for(kind, field_code, value, claim, now)
+                assertion_status = "accepted"
+                audit_action = "v2_field_verified"
+            else:
+                locator = get_object_or_404(SourceLocator.objects.select_related("document__source"), pk=locator_id)
+                review_due = locator.document.source.review_due_at
+                edges = [(locator, role, decision_ref)]
+                assertion_status = "withheld"
+                audit_action = "v2_evidence_attached"
+
+            assertion, _ = FieldAssertion.objects.update_or_create(
+                version=version,
+                field_code=field_code,
+                defaults={
+                    "value_digest": digest(value),
+                    "status": assertion_status,
+                    "verified_by": request.user,
+                    "verified_at": now,
+                    "review_due_at": review_due,
+                    "method_code": "cms_post_publish_verification" if operation == "verify_field" else "cms_evidence_attached",
+                    "decision_note": note or None,
+                },
+            )
+            for locator, edge_role, d_ref in edges:
+                AssertionEvidence.objects.update_or_create(
+                    assertion=assertion,
+                    locator=locator,
+                    defaults={"evidence_role": edge_role, "decision_ref": d_ref},
+                )
+            EditorialAuditLog.objects.create(
+                actor=request.user,
+                actor_username=request.user.get_username(),
+                action=audit_action,
+                target_type="core_v2",
+                reason=note or f"{operation} on {field_code}",
+                metadata={"version_id": version.pk, "object_key": str(version.object.public_key),
+                          "field_code": field_code, "locator_id": locator_id, "role": role},
+            )
+        return Response({
+            "version_id": version.pk,
+            "field_code": field_code,
+            "verification_status": (
+                VerificationStatus.VERIFIED if operation == "verify_field"
+                else (VerificationStatus.CONFLICTING if role == "contradicts" else VerificationStatus.PENDING_VERIFICATION)
+            ),
+        })
 
 
 urlpatterns = [

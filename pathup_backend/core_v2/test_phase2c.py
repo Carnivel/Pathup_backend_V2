@@ -91,14 +91,23 @@ class GovernanceFixture:
                                      expected_digest=proposal.payload_hash)
 
 class GovernanceTests(GovernanceFixture, TestCase):
-    def test_missing_evidence_and_wrong_digest_are_rejected(self):
+    def test_missing_evidence_allowed_and_wrong_digest_rejected(self):
+        from .evidence import VerificationStatus, versions_verification_summary
+        from .governance import RecordVersion
+
         target = self.target()
         target["claims"].pop("code")
+        pub_result = self.publish(self.approve(self.stage(target)))
+        self.assertEqual(pub_result["status"], "PUBLISHED")
+        version = RecordVersion.objects.filter(object__public_key=target["object_key"]).latest("version_no")
+        summary = versions_verification_summary([version])
+        self.assertEqual(summary["field_statuses"][version.pk]["code"], VerificationStatus.UNVERIFIED)
+        self.assertEqual(summary["field_statuses"][version.pk]["title"], VerificationStatus.VERIFIED)
+
+        bad_target = self.target()
+        bad_target["claims"]["code"] = {"value_digest": "0" * 64, "links": [{"locator_id": self.locator.pk, "role": "supports"}]}
         with self.assertRaises(ValidationError):
-            self.approve(self.stage(target))
-        target["claims"]["code"] = {"value_digest": "0" * 64, "links": [{"locator_id": self.locator.pk, "role": "supports"}]}
-        with self.assertRaises(ValidationError):
-            self.approve(self.stage(target))
+            self.approve(self.stage(bad_target))
         with self.assertRaises(ValidationError):
             register_document(content=b"wrong", expected_sha256="0" * 64)
 

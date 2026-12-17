@@ -43,6 +43,9 @@ def pilot_env(role, vault, services, *, rehearsal):
         PATHUP_V2_PILOT_BRIDGE_SECRET=services["bridge"], PATHUP_V2_MEILI_KEY=services["search"],
         PATHUP_V2_CMS_REVALIDATE_SECRET=services["revalidate"],
     )
+    if not rehearsal:
+        environment["PATHUP_V2_OWNER_DIRECT_PUBLISH_ENABLED"] = "True"
+        environment["PATHUP_V2_OWNER_DIRECT_PUBLISH_ACCOUNT"] = "admin"
     if role == "runtime":
         environment["PATHUP_V2_PILOT_PUBLIC_PASSWORD"] = vault["public"]["password"]
     redis_port, databases = (16380, (11, 12, 13)) if rehearsal else (16379, (8, 9, 10))
@@ -72,6 +75,17 @@ def serving_command(role, *args, services=None):
     vault = read_vault(PRIVATE / "phase-3b0-serving-principals.dpapi")
     env = pilot_env(role, vault, services or serving_secrets(), rehearsal=False)
     return subprocess.run([sys.executable, "-B", "manage.py", *args], cwd=HERE, env=env, check=True)
+
+
+def sync_serving_generation(*, services=None):
+    """Restore the active release's Redis and Meilisearch parity as the projector principal."""
+    code = (
+        "from core_v2.pilot_baseline import sync_active_generation; "
+        "release = sync_active_generation(); "
+        "print('synced', release.release_key, release.commit_position) "
+        "if release else print('no active release')"
+    )
+    serving_command("projector", "shell", "-c", code, services=services)
 
 
 def rehearsal_command(role, *args, services=None):

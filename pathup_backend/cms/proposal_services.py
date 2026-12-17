@@ -429,13 +429,14 @@ def save_draft_proposal(
     summary_note: str | None = None,
     proposed_payload: dict | None = None,
     evidence_items: list | None = None,
+    expected_digest: str | None = None,
 ) -> DataProposal:
     proposal = _lock_proposal(proposal_id)
     if not proposal:
         _raise_err('not_found', 'Proposal not found.', status_code=404)
     if proposal.target_type == 'core_v2':
         from core_v2.proposal import edit
-        return edit(proposal, actor, title=title, note=summary_note, payload=proposed_payload)
+        return edit(proposal, actor, title=title, note=summary_note, payload=proposed_payload, expected_digest=expected_digest)
     if proposal.is_frozen or proposal.status != DataProposal.STATUS_DRAFT:
         _raise_err(
             'proposal_frozen',
@@ -489,18 +490,12 @@ def submit_proposal_for_review(proposal_id: int, actor) -> DataProposal:
         except Exception as exc:
             _raise_err('validation_error', str(exc), status_code=400)
 
-    # Require supporting evidence on consequential numeric/status changes
+    # Evidence is optional during data entry and submission; fields without reviewed evidence remain UNVERIFIED.
     changed_keys = {
         k for k, v in payload.items()
         if v != (proposal.base_snapshot or {}).get(k)
     }
     consequential_touched = changed_keys & CONSEQUENTIAL_PROPOSAL_FIELDS
-    if proposal.action in ('create', 'update') and consequential_touched and not proposal.evidences.exists():
-        _raise_err(
-            'missing_evidence',
-            f"Attach at least one source citation/evidence before submitting changes to {', '.join(sorted(consequential_touched))}.",
-            status_code=400,
-        )
 
     now = timezone.now()
     proposal.payload_hash = _hash_payload(payload)
@@ -590,21 +585,7 @@ def decide_proposal_review(
     if decision in (DataProposal.STATUS_CHANGES_REQUESTED, DataProposal.STATUS_REJECTED) and not cleaned_note:
         _raise_err('validation_error', 'Review note is required when requesting changes or rejecting.', status_code=400)
 
-    if decision == DataProposal.STATUS_APPROVED:
-        unverified = proposal.evidences.filter(is_verified=False).count()
-        if unverified > 0:
-            _raise_err(
-                'unverified_evidence',
-                f"Verify all {unverified} attached evidence source(s) before approving this proposal.",
-                status_code=400,
-            )
-        if proposal.target_type == DataProposal.TARGET_COLLEGE_COURSE and proposal.proposed_payload.get('tuition_status') == 'confirmed_zero':
-            if not proposal.evidences.filter(is_verified=True).exists():
-                _raise_err(
-                    'evidence_required',
-                    "Confirmed zero tuition requires at least one verified ProposalEvidence citation.",
-                    status_code=400,
-                )
+    # Evidence is optional for proposal approval; unverified evidence items remain unverified until explicitly reviewed.
 
     now = timezone.now()
     proposal.status = decision
@@ -682,14 +663,22 @@ def decide_proposal_review(
 
 
 @transaction.atomic
-def reconcile_conflicted_proposal(proposal_id: int, actor, *, resolved_payload: dict | None = None) -> DataProposal:
+def reconcile_conflicted_proposal(
+    proposal_id: int,
+    actor,
+    *,
+    resolved_payload: dict | None = None,
+    title: str | None = None,
+    summary_note: str | None = None,
+    expected_digest: str | None = None,
+) -> DataProposal:
     """Create a fresh un-frozen DRAFT rebased onto live Core version after a 409 conflict."""
     proposal = _lock_proposal(proposal_id)
     if not proposal:
         _raise_err('not_found', 'Proposal not found.', status_code=404)
     if proposal.target_type == 'core_v2':
         from core_v2.proposal import reconcile
-        return reconcile(proposal, actor, resolved_payload)
+        return reconcile(proposal, actor, resolved_payload, title=title, note=summary_note, expected_digest=expected_digest)
     if proposal.status != DataProposal.STATUS_CONFLICT:
         _raise_err('invalid_transition', 'Only CONFLICT proposals can be reconciled.', status_code=409)
 

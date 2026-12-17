@@ -11,7 +11,16 @@ from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.utils import timezone
 
-from .governance import SourceDocument, SourceLocator, SourceRegistry
+from .governance import AssertionEvidence, FieldAssertion, SourceDocument, SourceLocator, SourceRegistry
+
+
+class VerificationStatus:
+    UNVERIFIED = "UNVERIFIED"
+    PENDING_VERIFICATION = "PENDING_VERIFICATION"
+    VERIFIED = "VERIFIED"
+    CONFLICTING = "CONFLICTING"
+    OUTDATED = "OUTDATED"
+    PARTIALLY_VERIFIED = "PARTIALLY_VERIFIED"
 
 
 def canonical_value(value):
@@ -182,3 +191,168 @@ def public_citation(locator):
                 "table": locator.table_label, "row": locator.row_no, "column": locator.column_no,
                 "anchor": locator.anchor}
     return None
+
+
+@transaction.atomic
+def register_url_document(*, source, canonical_url, document_key=None, mime_type="text/html",
+                          rights_code="citation", issued_at=None, language_code=None):
+    """Register or reuse a URL-backed SourceDocument without requiring a full binary upload."""
+    from .catalog_payloads import public_url
+
+    cleaned_url = public_url(canonical_url)
+    if not cleaned_url:
+        raise ValidationError({"canonical_url": "Enter a valid public HTTPS source URL."})
+    fingerprint = hashlib.sha256(cleaned_url.encode("utf-8")).hexdigest()
+    key = document_key or f"url-{fingerprint[:16]}"
+    existing = SourceDocument.objects.filter(source=source, document_key=key, content_sha256=fingerprint).first()
+    if existing is not None:
+        return existing
+    document = SourceDocument(
+        source=source,
+        canonical_url=cleaned_url,
+        document_key=key,
+        content_sha256=fingerprint,
+        fetched_at=timezone.now(),
+        issued_at=issued_at,
+        artifact_ref=f"url:{fingerprint[:48]}",
+        mime_type=mime_type,
+        language_code=language_code,
+        rights_code=rights_code,
+    )
+    document.full_clean()
+    document.save(force_insert=True)
+    return document
+
+
+def versions_verification_summary(versions, at=None):
+    """Compute per-field and overall verification states for a sequence of RecordVersions."""
+    at = at or timezone.now()
+    field_statuses = {}
+    overall_statuses = {}
+    last_verified_at = {}
+    deadlines = {}
+    if not versions:
+        return {
+            "field_statuses": field_statuses,
+            "overall_statuses": overall_statuses,
+            "last_verified_at": last_verified_at,
+            "deadlines": deadlines,
+        }
+
+    version_list = list(versions)
+    for offset in range(0, len(version_list), 2000):
+        chunk = version_list[offset:offset + 2000]
+        by_id = {v.pk: v for v in chunk}
+        assertions = list(FieldAssertion.objects.filter(version_id__in=by_id).values_list(
+            "pk", "version_id", "field_code", "value_digest", "status", "verified_at", "review_due_at",
+        ))
+        assertion_ids = [row[0] for row in assertions]
+        edges_by_assertion = {}
+        doc_ids = set()
+        for assertion_id, role, doc_id in AssertionEvidence.objects.filter(
+            assertion_id__in=assertion_ids,
+        ).values_list("assertion_id", "evidence_role", "locator__document_id"):
+            edges_by_assertion.setdefault(assertion_id, []).append((role, doc_id))
+            doc_ids.add(doc_id)
+
+        documents = {row[0]: row[1:] for row in SourceDocument.objects.filter(pk__in=doc_ids).values_list(
+            "pk", "source__status", "source__trust_scope", "source__rights_code", "source__review_due_at",
+            "rights_code", "fetched_at", "artifact_ref", "content_sha256",
+        )}
+
+        by_version_field = {}
+        for pk, version_id, field_code, value_digest, status, verified_at, review_due_at in assertions:
+            by_version_field.setdefault(version_id, {})[field_code] = (
+                pk, value_digest, status, verified_at, review_due_at,
+            )
+
+        for version_id, version in by_id.items():
+            snapshot = version.typed_snapshot or {}
+            kind = snapshot.get("kind")
+            fields = snapshot.get("fields") or {}
+            non_null = {k: v for k, v in fields.items() if v is not None}
+            v_assertions = by_version_field.get(version_id, {})
+            statuses = {}
+            latest_verified = None
+
+            for field_code, value in non_null.items():
+                row = v_assertions.get(field_code)
+                if row is None:
+                    statuses[field_code] = VerificationStatus.UNVERIFIED
+                    continue
+                assertion_id, val_digest, a_status, v_at, a_due = row
+                if val_digest != digest(value):
+                    statuses[field_code] = VerificationStatus.UNVERIFIED
+                    continue
+                edges = edges_by_assertion.get(assertion_id, [])
+                has_contradiction = any(role == "contradicts" for role, _ in edges)
+                if has_contradiction:
+                    statuses[field_code] = VerificationStatus.CONFLICTING
+                    continue
+                if a_status == "withheld":
+                    statuses[field_code] = VerificationStatus.PENDING_VERIFICATION
+                    continue
+                if a_status == "revoked":
+                    statuses[field_code] = VerificationStatus.UNVERIFIED
+                    continue
+                # a_status == "accepted"
+                if v_at and v_at > at:
+                    statuses[field_code] = VerificationStatus.PENDING_VERIFICATION
+                    continue
+                if a_due is not None and a_due <= at:
+                    statuses[field_code] = VerificationStatus.OUTDATED
+                    continue
+                has_valid_support = False
+                has_outdated_support = False
+                for role, doc_id in edges:
+                    if role != "supports":
+                        continue
+                    doc = documents.get(doc_id)
+                    if doc is None:
+                        continue
+                    src_status, _, _, src_due, _, _, _, _ = doc
+                    if src_status in ("suspended", "retired") or (src_due is not None and src_due <= at):
+                        has_outdated_support = True
+                        continue
+                    try:
+                        deadline = assess_authority(kind, field_code, at, *doc)
+                    except ValidationError:
+                        continue
+                    has_valid_support = True
+                    for boundary in (deadline, a_due):
+                        if boundary is not None:
+                            deadlines[version_id] = min(deadlines.get(version_id, boundary), boundary)
+                if has_valid_support:
+                    statuses[field_code] = VerificationStatus.VERIFIED
+                    if v_at is not None and (latest_verified is None or v_at > latest_verified):
+                        latest_verified = v_at
+                elif has_outdated_support:
+                    statuses[field_code] = VerificationStatus.OUTDATED
+                else:
+                    statuses[field_code] = VerificationStatus.UNVERIFIED
+
+            field_statuses[version_id] = statuses
+            if latest_verified is not None:
+                last_verified_at[version_id] = latest_verified
+            vals = set(statuses.values())
+            if not vals:
+                overall_statuses[version_id] = VerificationStatus.UNVERIFIED
+            elif VerificationStatus.CONFLICTING in vals:
+                overall_statuses[version_id] = VerificationStatus.CONFLICTING
+            elif vals == {VerificationStatus.VERIFIED}:
+                overall_statuses[version_id] = VerificationStatus.VERIFIED
+            elif VerificationStatus.PENDING_VERIFICATION in vals:
+                overall_statuses[version_id] = VerificationStatus.PENDING_VERIFICATION
+            elif VerificationStatus.OUTDATED in vals and VerificationStatus.VERIFIED not in vals:
+                overall_statuses[version_id] = VerificationStatus.OUTDATED
+            elif VerificationStatus.VERIFIED in vals:
+                overall_statuses[version_id] = VerificationStatus.PARTIALLY_VERIFIED
+            else:
+                overall_statuses[version_id] = VerificationStatus.UNVERIFIED
+
+    return {
+        "field_statuses": field_statuses,
+        "overall_statuses": overall_statuses,
+        "last_verified_at": last_verified_at,
+        "deadlines": deadlines,
+    }

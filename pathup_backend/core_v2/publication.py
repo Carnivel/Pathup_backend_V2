@@ -25,6 +25,7 @@ from .governance import (
 )
 from .models import AnchoredModel, CatalogObject, CatalogState, PublicRoute, PublicRouteCanonical
 from .proposal import (
+    exceeds_guided_limit,
     TARGET, audit, authorize, authorize_owner_direct_publisher, fields_for, timestamp, validate_payload,
 )
 from .services import (
@@ -135,6 +136,9 @@ def _normalized(field, raw):
             raise ValidationError({field.attname: "Catalog references require an object UUID."}) from None
     if field.is_relation:
         return field.target_field.to_python(raw)
+    if field.name in {"maps_url", "youtube_url", "campus_image"}:
+        from .campus_links import validate_link
+        validate_link(field.name, raw)
     value = field.to_python(raw)
     if isinstance(field, models.DecimalField):
         if not isinstance(raw, (str, Decimal, int)) or isinstance(raw, bool):
@@ -197,13 +201,20 @@ def _prepare(target, anchor, now):
             raw = field.get_default()
             fields[name] = _normalized(field, raw)
     assertions = {}
+    claims = target.get("claims") or {}
     old_claims = _inherited_evidence(source)
     for name, value in fields.items():
         if action == "withdraw" or (value is None and name not in target["fields"] and name not in old_claims):
             continue
-        claim = target["claims"].get(name) or old_claims.get(name)
-        assertions[name] = evidence_for(target["kind"], name, value, claim, now)
-    if set(target["claims"]) - assertions.keys():
+        if name in claims:
+            assertions[name] = evidence_for(target["kind"], name, value, claims[name], now)
+        elif name in old_claims and old_claims[name].get("value_digest") == digest(value):
+            # Preserve existing verified assertion only for unchanged fields with still-valid evidence.
+            try:
+                assertions[name] = evidence_for(target["kind"], name, value, old_claims[name], now)
+            except ValidationError:
+                pass
+    if set(claims) - assertions.keys():
         raise ValidationError("Every submitted claim must attach to an asserted field.")
     if bootstrap:
         issuer = TYPED_RECORDS[target["kind"]].objects.get(pk=anchor.pk)
@@ -211,7 +222,7 @@ def _prepare(target, anchor, now):
                 or any(locator.document.source.source_kind != ISSUER_KIND
                        for edges, _ in assertions.values() for locator, _, _ in edges)):
             raise ValidationError("The first publication must match its staged issuer identity and charter.")
-    if action == "update" and fields == inherited and not target["claims"] and not target.get("effective_from"):
+    if action == "update" and fields == inherited and not claims and not target.get("effective_from"):
         raise ValidationError("The update has no factual or effective-date change.")
     return Prepared(target, anchor, latest, source, start, end, fields, assertions)
 
@@ -408,7 +419,7 @@ def _commit(proposal_id, publisher, key, expected_digest, *, owner_direct=False,
     if getattr(settings, "PATHUP_PRIVATE_PILOT", False):
         if not owner_direct and publisher.pk in {proposal.created_by_id, proposal.submitted_by_id, *proposal.edited_by_user_ids}:
             raise ValidationError("The private pilot publisher must be independent of proposal contributors.")
-        if len(targets) > 5:
+        if exceeds_guided_limit(targets):
             raise ValidationError("Private pilot publication is limited to five targets per batch.")
         if cursor.active_release is None or cursor.active_release.commit_position != cursor.last_position:
             raise ValidationError("Activate the current private pilot generation before publishing again.")

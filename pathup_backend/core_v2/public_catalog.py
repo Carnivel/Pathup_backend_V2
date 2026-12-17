@@ -20,7 +20,8 @@ from .releases import _still_valid
 
 LOG = logging.getLogger(__name__)
 SUMMARY = ("id", "name", "slug", "city", "state", "district", "ownership_type", "rating", "nirf_rank",
-           "established_year", "university_name", "course_count", "min_fee", "website_url", "logo_url")
+           "established_year", "university_name", "course_count", "min_fee", "website_url", "logo_url",
+           "verification_status", "identity_verified", "last_verified_at")
 VIEW_MODELS = {PublicCollegeProjection: ActiveCollege, PublicOfferingProjection: ActiveOffering,
                PublicReferenceProjection: ActiveReference, PublicFeeProjection: ActiveFee}
 

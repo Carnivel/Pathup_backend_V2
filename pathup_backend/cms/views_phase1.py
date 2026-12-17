@@ -2,6 +2,7 @@ import csv
 import hashlib
 import secrets
 from datetime import timedelta
+from types import SimpleNamespace
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
@@ -562,8 +563,137 @@ def _compute_real_system_health(user) -> list[dict]:
     }
 
 
+def _collect_v2_catalog_dashboard_metrics(user, region_filter: str, all_states: bool, allowed_states: list[str]) -> dict:
+    """Read active-release Core V2 catalog metrics via runtime-accessible public projections."""
+    from core_v2.governance import PublicCollegeProjection, PublicFeeProjection, PublicOfferingProjection
+    from core_v2.public_catalog import CatalogRead
+
+    catalog = CatalogRead(SimpleNamespace(query_params={}, headers={}))
+    all_colleges_qs = scope_college_queryset(
+        catalog.rows(PublicCollegeProjection),
+        user,
+        state_field='payload__state',
+    )
+    all_college_rows = list(all_colleges_qs.values_list('campus_id', 'payload'))
+
+    if region_filter:
+        scoped_college_rows = [
+            (cid, p) for cid, p in all_college_rows
+            if (p.get('state') or '').strip().lower() == region_filter.lower()
+        ]
+    else:
+        scoped_college_rows = all_college_rows
+
+    total_colleges = len(scoped_college_rows)
+    published_colleges = total_colleges
+    draft_colleges = 0
+
+    campus_ids = [cid for cid, _ in scoped_college_rows]
+    offering_rows = (
+        list(
+            catalog.rows(PublicOfferingProjection)
+            .filter(campus_id__in=campus_ids)
+            .values_list('offering_id', 'campus_id', 'course_id', 'payload')
+        )
+        if campus_ids
+        else []
+    )
+    total_offerings = len(offering_rows)
+    offering_ids = [oid for oid, _, _, _ in offering_rows]
+    fee_offering_ids = (
+        set(
+            catalog.rows(PublicFeeProjection)
+            .filter(offering_id__in=offering_ids)
+            .values_list('offering_id', flat=True)
+        )
+        if offering_ids
+        else set()
+    )
+    offerings_with_fees = sum(
+        1
+        for oid, _, _, payload in offering_rows
+        if oid in fee_offering_ids
+        or any(
+            any(c.get('status') in ('known', 'confirmed_zero') for c in (s.get('components') or []))
+            for s in (payload.get('fee_schedules') or [])
+        )
+    )
+
+    if region_filter or not all_states:
+        total_courses = len({course_id for _, _, course_id, _ in offering_rows})
+    else:
+        total_courses = catalog.references('course').count()
+
+    if total_colleges > 0:
+        with_web = sum(1 for _, p in scoped_college_rows if p.get('website_url'))
+        with_univ = sum(
+            1 for _, p in scoped_college_rows
+            if p.get('university_name') or ((p.get('detail') or {}).get('university'))
+        )
+        with_courses = sum(1 for _, p in scoped_college_rows if (p.get('course_count') or 0) > 0)
+        with_accred = sum(
+            1 for _, p in scoped_college_rows
+            if p.get('accreditation_facets') or ((p.get('detail') or {}).get('accreditations'))
+        )
+        college_cov = round(((with_web + with_univ + with_courses + with_accred) / (4 * total_colleges)) * 100)
+    else:
+        college_cov = 0
+
+    all_campus_ids = [cid for cid, _ in all_college_rows]
+    offerings_per_campus: dict[int, int] = {}
+    if all_campus_ids:
+        for cid in (
+            catalog.rows(PublicOfferingProjection)
+            .filter(campus_id__in=all_campus_ids)
+            .values_list('campus_id', flat=True)
+        ):
+            offerings_per_campus[cid] = offerings_per_campus.get(cid, 0) + 1
+
+    region_rows = []
+    target_regions = [region_filter] if region_filter else DEFAULT_KEY_REGIONS
+    allowed_lower = {s.lower() for s in allowed_states}
+    for reg in target_regions:
+        if not all_states and reg.lower() not in allowed_lower:
+            continue
+        reg_colleges = [
+            (cid, p) for cid, p in all_college_rows
+            if (p.get('state') or '').strip().lower() == reg.lower()
+        ]
+        r_col_cnt = len(reg_colleges)
+        r_course_cnt = sum(offerings_per_campus.get(cid, 0) for cid, _ in reg_colleges)
+        if r_col_cnt > 0:
+            rw = sum(1 for _, p in reg_colleges if p.get('website_url'))
+            ru = sum(
+                1 for _, p in reg_colleges
+                if p.get('university_name') or ((p.get('detail') or {}).get('university'))
+            )
+            rc = sum(1 for _, p in reg_colleges if (p.get('course_count') or 0) > 0)
+            r_cov = round(((rw + ru + rc) / (3 * r_col_cnt)) * 100)
+        else:
+            r_cov = 0
+        region_rows.append({
+            'region': reg,
+            'colleges': r_col_cnt,
+            'courses': r_course_cnt,
+            'coverage': r_cov,
+        })
+
+    return {
+        'total_colleges': total_colleges,
+        'published_colleges': published_colleges,
+        'draft_colleges': draft_colleges,
+        'total_offerings': total_offerings,
+        'offerings_with_fees': offerings_with_fees,
+        'total_courses': total_courses,
+        'college_cov': college_cov,
+        'region_rows': region_rows,
+    }
+
+
 class StudioDashboardV2View(Phase1StudioBaseView):
     def get(self, request):
+        from pathup_backend.pilot import compatibility_enabled
+
         days_raw = request.query_params.get('days', '30')
         try:
             days = max(1, min(int(days_raw), 365))
@@ -578,18 +708,47 @@ class StudioDashboardV2View(Phase1StudioBaseView):
                 return Response({'code': 'permission_denied', 'message': str(exc)}, status=403)
 
         all_states, allowed_states = get_user_region_scope(request.user)
-        colleges_qs = scope_college_queryset(College.objects.filter(is_archived=False), request.user)
-        if region_filter:
-            colleges_qs = colleges_qs.filter(state__iexact=region_filter)
+        use_v2_catalog = compatibility_enabled()
+        v2_metrics = None
+        if use_v2_catalog:
+            try:
+                v2_metrics = _collect_v2_catalog_dashboard_metrics(
+                    request.user, region_filter, all_states, allowed_states
+                )
+            except OperationalError as exc:
+                if not _is_mysql_access_denied(exc):
+                    raise
+                v2_metrics = {
+                    'total_colleges': 0,
+                    'published_colleges': 0,
+                    'draft_colleges': 0,
+                    'total_offerings': 0,
+                    'offerings_with_fees': 0,
+                    'total_courses': 0,
+                    'college_cov': 0,
+                    'region_rows': [],
+                }
 
-        total_colleges = colleges_qs.count()
-        published_colleges = colleges_qs.filter(status='completed').count()
-        draft_colleges = colleges_qs.filter(status='draft').count()
+        if v2_metrics is not None:
+            total_colleges = v2_metrics['total_colleges']
+            published_colleges = v2_metrics['published_colleges']
+            draft_colleges = v2_metrics['draft_colleges']
+            total_offerings = v2_metrics['total_offerings']
+            offerings_with_fees = v2_metrics['offerings_with_fees']
+            total_courses = v2_metrics['total_courses']
+        else:
+            colleges_qs = scope_college_queryset(College.objects.filter(is_archived=False), request.user)
+            if region_filter:
+                colleges_qs = colleges_qs.filter(state__iexact=region_filter)
 
-        offerings_qs = CollegeCourse.objects.filter(college__in=colleges_qs, is_offered=True)
-        total_offerings = offerings_qs.count()
-        offerings_with_fees = offerings_qs.filter(tuition_status__in=('known', 'confirmed_zero')).count()
-        total_courses = Course.objects.filter(colleges_offering__in=offerings_qs).distinct().count() if region_filter or not all_states else Course.objects.count()
+            total_colleges = colleges_qs.count()
+            published_colleges = colleges_qs.filter(status='completed').count()
+            draft_colleges = colleges_qs.filter(status='draft').count()
+
+            offerings_qs = CollegeCourse.objects.filter(college__in=colleges_qs, is_offered=True)
+            total_offerings = offerings_qs.count()
+            offerings_with_fees = offerings_qs.filter(tuition_status__in=('known', 'confirmed_zero')).count()
+            total_courses = Course.objects.filter(colleges_offering__in=offerings_qs).distinct().count() if region_filter or not all_states else Course.objects.count()
 
         articles_qs = EditorialArticle.objects.select_related('category', 'owner', 'working_revision', 'published_revision')
         counts_raw = articles_qs.values('status').annotate(total=Count('id'))
@@ -638,8 +797,10 @@ class StudioDashboardV2View(Phase1StudioBaseView):
         pending_claims_count = ClaimEvidence.objects.filter(status='pending').count()
         pending_reviews_count = len(in_review_articles) + (pending_proposals_count or 0) + corrections_qs.count()
 
-        # Real College profile field completeness on scoped colleges (Phase 1 real baseline)
-        if total_colleges > 0:
+        # Real College profile field completeness on scoped colleges (Phase 1 / Core V2 baseline)
+        if v2_metrics is not None:
+            college_cov = v2_metrics['college_cov']
+        elif total_colleges > 0:
             with_web = colleges_qs.exclude(Q(website_url__isnull=True) | Q(website_url='')).count()
             with_univ = colleges_qs.filter(university__isnull=False).count()
             with_courses = colleges_qs.filter(offered_courses__isnull=False).distinct().count()
@@ -673,27 +834,30 @@ class StudioDashboardV2View(Phase1StudioBaseView):
             })
 
         # Key region breakdown (Kerala, Karnataka, Tamil Nadu filtered by user's authorized scope)
-        region_rows = []
-        target_regions = [region_filter] if region_filter else DEFAULT_KEY_REGIONS
-        for reg in target_regions:
-            if not all_states and reg.lower() not in {s.lower() for s in allowed_states}:
-                continue
-            r_cols = College.objects.filter(state__iexact=reg)
-            r_col_cnt = r_cols.count()
-            r_course_cnt = CollegeCourse.objects.filter(college__state__iexact=reg).count()
-            if r_col_cnt > 0:
-                rw = r_cols.exclude(Q(website_url__isnull=True) | Q(website_url='')).count()
-                ru = r_cols.filter(university__isnull=False).count()
-                rc = r_cols.filter(offered_courses__isnull=False).distinct().count()
-                r_cov = round(((rw + ru + rc) / (3 * r_col_cnt)) * 100)
-            else:
-                r_cov = 0
-            region_rows.append({
-                'region': reg,
-                'colleges': r_col_cnt,
-                'courses': r_course_cnt,
-                'coverage': r_cov,
-            })
+        if v2_metrics is not None:
+            region_rows = v2_metrics['region_rows']
+        else:
+            region_rows = []
+            target_regions = [region_filter] if region_filter else DEFAULT_KEY_REGIONS
+            for reg in target_regions:
+                if not all_states and reg.lower() not in {s.lower() for s in allowed_states}:
+                    continue
+                r_cols = College.objects.filter(state__iexact=reg)
+                r_col_cnt = r_cols.count()
+                r_course_cnt = CollegeCourse.objects.filter(college__state__iexact=reg).count()
+                if r_col_cnt > 0:
+                    rw = r_cols.exclude(Q(website_url__isnull=True) | Q(website_url='')).count()
+                    ru = r_cols.filter(university__isnull=False).count()
+                    rc = r_cols.filter(offered_courses__isnull=False).distinct().count()
+                    r_cov = round(((rw + ru + rc) / (3 * r_col_cnt)) * 100)
+                else:
+                    r_cov = 0
+                region_rows.append({
+                    'region': reg,
+                    'colleges': r_col_cnt,
+                    'courses': r_course_cnt,
+                    'coverage': r_cov,
+                })
 
         # Review queue combined list
         review_queue = []

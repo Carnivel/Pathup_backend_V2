@@ -7,12 +7,13 @@ from django.core.cache import cache
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import transaction
 from django.utils import timezone
+from meilisearch.errors import MeilisearchApiError
 
 from cms.permissions import ROLE_PUBLISHER
 from colleges.search_service import get_meilisearch_client
 
 from .evidence import digest
-from .generation_effects import generation_index, sync_empty_baseline
+from .generation_effects import generation_index, sync_empty_baseline, sync_generation
 from .governance import CatalogPublication, ProjectionWatermark, PublicCollegeProjection, PublicOfferingProjection
 from .governance import PublicationCursor, PublishedRelease
 from .proposal import authorize, require_process
@@ -39,7 +40,7 @@ def _assert_zero_parity(release):
     assert_release_parity(release, require_delivery=False)
 
 
-def assert_release_parity(release, *, require_delivery=True):
+def _assert_sql_parity(release, *, require_delivery=True):
     now = timezone.now()
     if (release.selection_at > now or (release.valid_until and release.valid_until <= now)
             or (release.invalidated_at and release.invalidated_at <= now)
@@ -49,6 +50,10 @@ def assert_release_parity(release, *, require_delivery=True):
         release=release, last_position=release.commit_position, consumer__in=("sql", "projection"),
     ).values_list("consumer", flat=True)) != {"sql", "projection"}):
         raise ValidationError("The private pilot SQL and delivery positions do not match.")
+
+
+def assert_release_parity(release, *, require_delivery=True):
+    _assert_sql_parity(release, require_delivery=require_delivery)
     marker = cache.get(f"public_generation:{release.release_key}")
     if marker != release.selection_manifest_hash:
         raise ValidationError("Redis does not match the current generation.")
@@ -57,6 +62,27 @@ def assert_release_parity(release, *, require_delivery=True):
         index = client.get_index(generation_index(release, kind))
         if model.objects.filter(release=release).count() != index.get_stats().number_of_documents:
             raise ValidationError("The private pilot SQL and search generations do not match.")
+
+
+def sync_active_generation():
+    """Re-hydrate Redis and Meilisearch for the active private-pilot release after a cache restart."""
+    _require_pilot("projector")
+    cursor = PublicationCursor.objects.select_related("active_release").filter(environment=CURSOR).first()
+    if cursor is None or cursor.active_release is None:
+        return None
+    release = cursor.active_release
+    _assert_sql_parity(release, require_delivery=True)
+    try:
+        assert_release_parity(release)
+        return release
+    except (ValidationError, MeilisearchApiError):
+        pass
+    if release.commit_position == 0:
+        sync_empty_baseline(release, monotonic() + 60)
+    else:
+        sync_generation(release, monotonic() + 120)
+    assert_release_parity(release)
+    return release
 
 
 def _authorize_initializer(actor, role, operations):

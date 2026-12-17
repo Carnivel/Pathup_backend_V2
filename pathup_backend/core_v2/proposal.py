@@ -118,6 +118,23 @@ def fields_for(kind):
             if not field.primary_key and not field.generated}
 
 
+def exceeds_guided_limit(targets):
+    if len(targets) <= 5:
+        return False
+    campuses = [t for t in targets if t["kind"] == "campus" and t["action"] == "create"]
+    if len(campuses) != 1:
+        return True
+    offerings = [t for t in targets if t["kind"] == "offering"]
+    return (
+        len(offerings) > 50
+        or any(t["action"] != "create" or t["fields"].get("campus_id") != campuses[0]["object_key"]
+               for t in offerings)
+        or any(t["action"] != "create" or t["kind"] not in
+               {"campus", "organization", "public_route", "affiliation", "offering"} for t in targets)
+        or len({t["kind"] for t in targets if t["kind"] != "offering"}) != len(targets) - len(offerings)
+    )
+
+
 def validate_payload(payload):
     if not isinstance(payload, dict) or set(payload) - {
         "targets", "reverts_publication_id", "merge", "career_links", "correction_id",
@@ -139,11 +156,12 @@ def validate_payload(payload):
     if reversal is not None and (type(reversal) is not int or reversal < 1):
         raise ValidationError("Invalid publication reference.")
     keys = set()
-    required = {"object_key", "kind", "action", "base_version_id", "fields", "claims"}
+    required = {"object_key", "kind", "action", "base_version_id", "fields"}
     for target in targets:
         if (not isinstance(target, dict) or not required <= target.keys()
-                or target.keys() - required - {"effective_from", "effective_to", "restore_version_id"}):
+                or target.keys() - required - {"claims", "effective_from", "effective_to", "restore_version_id"}):
             raise ValidationError("Invalid proposal target structure.")
+        target.setdefault("claims", {})
         if not isinstance(target["kind"], str) or target["kind"] not in TYPED_RECORDS:
             raise ValidationError("Unknown typed target.")
         if not isinstance(target["action"], str) or target["action"] not in OPERATIONS:
@@ -188,7 +206,7 @@ def audit(proposal, actor, action, *, reason="", metadata=None):
 
 def prepare_targets(payload):
     targets = validate_payload(payload)
-    if getattr(settings, "PATHUP_PRIVATE_PILOT", False) and len(targets) > 5:
+    if getattr(settings, "PATHUP_PRIVATE_PILOT", False) and exceeds_guided_limit(targets):
         raise ValidationError("Private pilot proposals are limited to five targets. Publish prerequisite records first.")
     reversal = payload.get("reverts_publication_id")
     reverted_objects = None
@@ -338,10 +356,16 @@ def create_draft(actor, payload, *, title, note="", source="studio", parent=None
     return proposal
 
 
-def edit(proposal, actor, *, title, note, payload):
+def edit(proposal, actor, *, title, note, payload, expected_digest=None):
     authorize(actor, ROLE_DATA_EDITOR)
     if proposal.is_frozen or proposal.status != DataProposal.STATUS_DRAFT:
         _raise_err("proposal_frozen", "Only a draft can be edited.", status_code=409)
+    if expected_digest is not None and proposal.payload_hash != expected_digest:
+        _raise_err(
+            "version_conflict",
+            "This draft changed on the server after you opened it. Reload the proposal before saving.",
+            status_code=409,
+        )
     if title is not None:
         proposal.title = title.strip()[:255] or proposal.title
     if note is not None:
@@ -391,11 +415,19 @@ def review(proposal, actor, decision, note):
     return proposal, None
 
 
-def reconcile(proposal, actor, payload):
+def reconcile(proposal, actor, payload, *, title=None, note=None, expected_digest=None):
     authorize(actor, ROLE_DATA_EDITOR)
     if proposal.status not in {DataProposal.STATUS_CONFLICT, DataProposal.STATUS_CHANGES_REQUESTED}:
         _raise_err("invalid_transition", "Only a conflicted or returned proposal can be revised.", status_code=409)
-    child = create_draft(actor, payload, title=proposal.title, note=proposal.summary_note,
+    if expected_digest is not None and proposal.payload_hash != expected_digest:
+        _raise_err(
+            "version_conflict",
+            "This proposal changed on the server after you opened it. Reload the proposal before revising.",
+            status_code=409,
+        )
+    resolved_title = title.strip()[:255] if isinstance(title, str) and title.strip() else proposal.title
+    resolved_note = note if isinstance(note, str) else proposal.summary_note
+    child = create_draft(actor, payload, title=resolved_title, note=resolved_note,
                          source="studio" if proposal.source_type == "research" else proposal.source_type, parent=proposal)
     proposal.status = DataProposal.STATUS_SUPERSEDED
     save_proposal_fields(proposal, ["status", "updated_at"])

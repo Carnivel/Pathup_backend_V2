@@ -117,4 +117,4 @@ def sync_generation(release, deadline, *, next_url=None, next_secret=None):
     if next_url:
         _revalidate(release, deadline, next_url, next_secret)
     _remaining_seconds(deadline, "v2_cache_generation_marker")
-    cache.set(f"public_generation:{release.release_key}", release.selection_manifest_hash, timeout=3600)
+    cache.set(f"public_generation:{release.release_key}", release.selection_manifest_hash, timeout=None)

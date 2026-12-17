@@ -8,7 +8,7 @@ from django.db.models import F, Q
 from django.utils import timezone
 
 from .application import PublicReferenceProjection
-from .evidence import canonical_value
+from .evidence import VerificationStatus, canonical_value
 from .governance import AssertionEvidence, CareerCourse
 from .outcomes import StudentReview
 
@@ -40,9 +40,13 @@ def public_url(value):
 
 
 class CompatibilityPayloads:
-    def __init__(self, release, by_kind):
+    def __init__(self, release, by_kind, *, verification=None):
         self.release = release
         self.by_kind = by_kind
+        self.verification = verification or {
+            "field_statuses": {}, "overall_statuses": {}, "last_verified_at": {}, "deadlines": {},
+        }
+        self.version_by_key = {}
         self.objects = {}
         self.children = defaultdict(list)
         self.routes = {}
@@ -55,6 +59,7 @@ class CompatibilityPayloads:
         for group in by_kind.values():
             for version in group:
                 record = version.typed_snapshot
+                self.version_by_key[record["object_key"]] = version
                 self.objects[record["object_key"]] = record["fields"]
                 for relation in record["dependency_versions"]:
                     self.children[(record["kind"], relation, record["fields"][relation])].append(record)
@@ -160,17 +165,42 @@ class CompatibilityPayloads:
                 "slug": slug or key, "canonical_path": prefix + (slug or key),
                 "aliases": aliases + sorted(set(canonicals))}
 
+    def is_verified_key(self, object_key):
+        version = self.version_by_key.get(object_key)
+        if version is None:
+            return False
+        return self.verification["overall_statuses"].get(version.pk) == VerificationStatus.VERIFIED
+
+    def _version_verification_meta(self, version, identity_fields=()):
+        statuses = self.verification["field_statuses"].get(version.pk, {})
+        overall = self.verification["overall_statuses"].get(version.pk, VerificationStatus.UNVERIFIED)
+        last_verified = self.verification["last_verified_at"].get(version.pk)
+        identity_verified = bool(identity_fields) and all(
+            statuses.get(f) == VerificationStatus.VERIFIED for f in identity_fields if statuses.get(f) is not None
+        )
+        return {
+            "verification_status": overall,
+            "is_verified": overall == VerificationStatus.VERIFIED,
+            "identity_verified": identity_verified,
+            "last_verified_at": last_verified.isoformat() if last_verified else None,
+            "field_statuses": statuses,
+        }
+
     def college(self, version):
         key, fields = self.snapshot(version)
         identity = self._identity(key, "colleges", "legacy:college")
         identity["aliases"] += self.legacy_keys[("legacy:college_slug", key)]
+        # Safeguard: only expose verified affiliations as established facts on public college records.
         affiliations = [{"name": self.label(row["awarding_org_id"]), "role": row["role"],
                          "university_path": f"/universities/{row['awarding_org_id']}"
                          if self.fields(row["awarding_org_id"]).get("organization_kind") == "university" else None,
                          "from": row["start_on"], "until": row["end_on"]}
-                        for row in self.linked("affiliation", "campus_id", key)
-                        if row["scope_kind"] == "campus" and row["start_on"] <= self.day
+                        for rec in self.children[("affiliation", "campus_id", key)]
+                        for row in [rec["fields"]]
+                        if self.is_verified_key(rec["object_key"])
+                        and row["scope_kind"] == "campus" and row["start_on"] <= self.day
                         and (not row["end_on"] or self.day < row["end_on"])]
+        v_meta = self._version_verification_meta(version, ("display_name", "state_id", "organization_id"))
         college = {
             **identity, "name": fields["display_name"], "state": self.label(fields["state_id"]),
             "district": self.label(fields["district_id"]), "city": self.label(fields["city_id"]),
@@ -178,6 +208,9 @@ class CompatibilityPayloads:
             "established_year": fields["established_year"], "university_name": affiliations[0]["name"] if affiliations else None,
             "course_count": 0, "min_fee": None, "nirf_rank": None, "rating": None, "logo_url": None,
             "institution_type": self.fields(fields["organization_id"]).get("organization_kind"),
+            "verification_status": v_meta["verification_status"],
+            "identity_verified": v_meta["identity_verified"],
+            "last_verified_at": v_meta["last_verified_at"],
         }
         facilities = [self.label(row["facility_id"]) for row in self.linked("campus_facility", "campus_id", key)
                       if row["availability"] == "available"]
@@ -203,7 +236,12 @@ class CompatibilityPayloads:
             "avg_rating": canonical_value((sum(Decimal(row["rating_score"]) for row in reviews) / len(reviews))
                                           .quantize(Decimal("0.01"))),
         }
+        if fields.get("campus_image"):
+            images.insert(0, {"image": fields["campus_image"], "caption": fields["display_name"], "is_primary": True})
         college["detail"] = {
+            "campus_image": fields.get("campus_image"),
+            "maps_url": public_url(fields.get("maps_url")),
+            "youtube_url": public_url(fields.get("youtube_url")),
             "country": self.label(fields["country_id"]), "email": fields["public_email"],
             "phone_number": fields["public_phone"], "latitude": fields["latitude"], "longitude": fields["longitude"],
             "address_line": ", ".join(value for value in (fields["address_line1"], fields["address_line2"]) if value) or None,
@@ -221,15 +259,22 @@ class CompatibilityPayloads:
                         for row in self.linked("rating_observation", "subject_id", key)],
             "rankings": [{**pick(row, "rank_low", "rank_high"), **pick(self.fields(row["edition_id"]),
                                                                       "scheme_code", "edition_year", "category_code")}
-                         for row in self.linked("ranking_result", "subject_id", key)],
+                         for rec in self.children[("ranking_result", "subject_id", key)]
+                         for row in [rec["fields"]]
+                         if self.is_verified_key(rec["object_key"])],
             "sources": self.sources.get(version.pk, []),
-            "last_verified_at": version.publication.committed_at.isoformat(),
+            "verification": v_meta,
+            "last_verified_at": v_meta["last_verified_at"],
         }
         return college
 
     def accreditation(self, key):
         result = []
-        for row in self.linked("accreditation_award", "subject_id", key):
+        for rec in self.children[("accreditation_award", "subject_id", key)]:
+            # Safeguard: never display unsupported accreditation/regulatory claims as established facts.
+            if not self.is_verified_key(rec["object_key"]):
+                continue
+            row = rec["fields"]
             if row["award_status"] == "active" and row["valid_from"] <= self.day and (
                 row["valid_to"] is None or self.day < row["valid_to"]
             ):
@@ -301,6 +346,12 @@ class CompatibilityPayloads:
                              "rank_list": self.fields(row["rank_list_id"]).get("list_code")}
                             for row in self.linked("cutoff", "admission_scope_id", scope_key)],
             })
+        course_version = self.version_by_key.get(fields["course_id"])
+        course_v_meta = (
+            self._version_verification_meta(course_version, ("title", "degree_id"))
+            if course_version else {"verification_status": VerificationStatus.UNVERIFIED, "is_verified": False, "last_verified_at": None}
+        )
+        offering_v_meta = self._version_verification_meta(version, ("campus_id", "course_id"))
         entry = {
             "id": key, "campus": fields["campus_id"], "course": course,
             "title": fields["official_title"] or course["name"], "mode": fields["mode_code"],
@@ -308,6 +359,8 @@ class CompatibilityPayloads:
             "tuition_fee": None, "tuition_status": "unknown", "admission_scopes": admissions,
             "placements": self.placements(key), "accreditations": self.accreditation(key),
             "sources": self.sources.get(version.pk, []),
+            "verification": offering_v_meta,
+            "course_verification": course_v_meta,
         }
         geo_key = self.fields(fields["campus_id"]).get("state_id")
         if geo_key:

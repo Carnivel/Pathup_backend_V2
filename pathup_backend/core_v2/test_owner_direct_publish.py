@@ -234,9 +234,27 @@ class OwnerDirectPublishTests(TestCase):
                 "base_version_id": None, "fields": {"code": "DES", "title": "Design"}, "claims": {},
             }]
         }
+        p_unverified = create_data_proposal(
+            target_type="core_v2", action="update", actor=self.owner,
+            title="Optional evidence direct publish", proposed_payload=no_evidence,
+        )
+        res = publish_owner_direct_proposal(
+            p_unverified.pk, self.owner,
+            idempotency_key=f"owner-{p_unverified.pk}-1", expected_digest=p_unverified.payload_hash,
+            override_reason="Valid length reason",
+        )
+        self.assertEqual(res["status"], "PUBLISHED")
+
+        bad_digest = {
+            "targets": [{
+                "object_key": str(uuid4()), "kind": "stream", "action": "create",
+                "base_version_id": None, "fields": {"code": "BAD", "title": "Bad"},
+                "claims": {"code": {"value_digest": "0" * 64, "links": [{"locator_id": self.locator.pk, "role": "supports"}]}},
+            }]
+        }
         p_bad = create_data_proposal(
             target_type="core_v2", action="update", actor=self.owner,
-            title="Missing evidence", proposed_payload=no_evidence,
+            title="Invalid digest", proposed_payload=bad_digest,
         )
         with self.assertRaises(ValidationError):
             publish_owner_direct_proposal(
